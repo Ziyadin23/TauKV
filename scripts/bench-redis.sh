@@ -4,13 +4,13 @@
 # Redis image (podman or docker) with host networking.
 #
 # Usage: scripts/bench-redis.sh [output.csv]
-# Environment: N (requests, default 200000), NP (requests when pipelining,
-# default 1000000), RUNS (repetitions, default 3), DATA_DIR (where TauKV
+# Environment: N (requests, default 1000000), NP (requests when pipelining,
+# default 4000000), RUNS (repetitions, default 3), DATA_DIR (where TauKV
 # stores data; must be on a real disk, not tmpfs, default ~/.cache/taukv-bench).
 set -euo pipefail
 
-N=${N:-200000}
-NP=${NP:-1000000}
+N=${N:-1000000}
+NP=${NP:-4000000}
 RUNS=${RUNS:-3}
 CLIENTS=50
 KEYSPACE=100000
