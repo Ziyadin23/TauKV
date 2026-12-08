@@ -38,8 +38,22 @@
   redis-cli 7.4 (including `--scan`) and redis-benchmark 7.4 (SET, GET, PING,
   MSET, pipelined `-P 16`).
 
+- Phase 6: Go benchmarks (sequential/random/parallel writes, hit/miss reads,
+  scans), Bloom filter on/off (99.1% of block reads avoided for missing keys,
+  8× faster lookups), write amplification (3.3 sequential, 7.4 random, 4.7
+  overwrites, WAL included), redis-benchmark comparison with Redis 7.4 for
+  SET/GET with and without pipelining under two durability settings;
+  `docs/BENCHMARKS.md`. The server now commits pipelined runs of SET as one
+  batch (8× faster pipelined SET with `-sync always`).
+
 ## Next
-- Phase 6: benchmarks.
+- Phase 7: Dockerfile, release workflow, `v0.1.0`, final README.
 
 ## Known issues
-- None known.
+- Sequential inserts are slower than random inserts while compaction runs
+  (WAL `write(2)` calls take twice as long); root cause not found yet. See
+  `docs/BENCHMARKS.md`.
+- With `-sync always`, flush and compaction fsyncs compete with WAL fsyncs,
+  making TauKV about 1.4× slower than Redis for durable SETs.
+- Tail latency spikes (tens to hundreds of ms) during flushes, compactions and
+  write stalls.
