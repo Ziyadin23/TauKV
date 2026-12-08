@@ -1,0 +1,63 @@
+# Design Decisions
+
+Each entry: the decision, the alternatives considered, and why.
+
+## D1. Toolchain: Go 1.26, tested on 1.26 and latest stable in CI
+- **Decision:** `go.mod` declares `go 1.26`; CI runs on Go 1.26.x and the latest stable release.
+- **Alternatives:** require the newest release (1.27) only.
+- **Why:** the development machine has the distribution's Go 1.26 package. Declaring 1.26 keeps local builds working without toolchain downloads, and the CI matrix proves the code also builds on the latest release.
+
+## D2. Public package at the module root
+- **Decision:** the engine API lives in package `taukv` at the module root; implementation details live under `internal/`.
+- **Alternatives:** a `pkg/taukv` or `engine/` subpackage.
+- **Why:** shortest import path for users, and `internal/` stops users depending on internals.
+
+## D3. Sequence numbers in internal keys
+- **Decision:** every write gets a sequence number stored in an 8-byte trailer on each key (`seq << 8 | kind`).
+- **Alternatives:** no sequence numbers, newest source wins by position.
+- **Why:** gives consistent snapshots to `Get` and `Scan` while writes continue, allows an append-only lock-free skip list (an overwrite is a new node), and makes merging unambiguous. It costs 8 bytes per entry.
+
+## D4. Full-snapshot manifest, rewritten atomically
+- **Decision:** the manifest is a complete description of live files, rewritten by write-tmp → fsync → rename → fsync dir.
+- **Alternatives:** an append-only manifest log of version edits plus a CURRENT pointer, as in LevelDB.
+- **Why:** much simpler to read and to recover from; the number of files is small, so rewriting a few KB per flush or compaction is cheap.
+
+## D5. One WAL file per memtable; flush recovered data on Open
+- **Decision:** rotating the memtable starts a new WAL file. On `Open` the WALs are replayed into a memtable that is flushed to L0 right away, and then a fresh WAL is started.
+- **Alternatives:** keep appending to the old WAL after recovery.
+- **Why:** after recovery the old WAL may end in a torn record. Flushing and starting fresh avoids appending after garbage, and recovery stays one simple code path.
+
+## D6. WAL record header carries its own checksum
+- **Decision:** the record header is `length | CRC(length) | CRC(payload)`.
+- **Alternatives:** a single CRC over length+payload; LevelDB's 32 KiB block fragmentation.
+- **Why:** with a single CRC, a bit flip in a length field in the middle of the log looks like a torn tail and would silently drop every later record. With a header CRC, a bad length is reported as corruption. Only a damaged final record is treated as a torn write.
+
+## D7. SSTable data blocks without prefix compression or restart points
+- **Decision:** entries are stored whole and a block is searched linearly.
+- **Alternatives:** LevelDB-style shared-prefix encoding with restart arrays.
+- **Why:** simpler and easier to verify. Blocks are about 4 KiB, so a linear search costs little next to the disk read. Prefix compression would mostly save space, which is not a goal here.
+
+## D8. A single frozen memtable
+- **Decision:** at most one frozen memtable waits for flush; writers stall if the active memtable fills before that flush finishes.
+- **Alternatives:** a queue of frozen memtables.
+- **Why:** matches the read path in the spec (active → frozen → SSTables) and bounds memory. Flushing a 4 MiB memtable is fast, so stalls are rare.
+
+## D9. Separate flusher and compactor goroutines
+- **Decision:** one goroutine flushes memtables and another runs compactions, one at a time.
+- **Alternatives:** a single background goroutine that does both (LevelDB).
+- **Why:** a long compaction does not delay a flush, so writers stall less. Only the compactor touches levels ≥ 1, and the flusher only adds L0 files, so the two coordinate only when installing a version, which a manifest mutex serializes.
+
+## D10. File deletion by per-file reference counts
+- **Decision:** each SSTable counts the versions that contain it, and is closed and deleted when that count reaches zero.
+- **Alternatives:** scan all live versions for referenced files on every change.
+- **Why:** readers hold a version reference, so compaction can never delete a file that a reader is still using, and there is no global scan.
+
+## D11. Bloom filter hashing
+- **Decision:** a 64-bit FNV-1a hash, split into two 32-bit halves for double hashing (Kirsch–Mitzenmacher), with k = round(bitsPerKey × ln 2).
+- **Alternatives:** murmur3 or xxhash (not in the standard library); k independent hashes.
+- **Why:** standard library only. Double hashing gives the same false-positive rate as k independent hashes for a fraction of the cost.
+
+## D12. No file locking on Windows
+- **Decision:** the directory LOCK file uses `flock(2)` on Unix and is a no-op on other platforms.
+- **Alternatives:** `LockFileEx` through `golang.org/x/sys`.
+- **Why:** the engine uses the standard library only. Windows is a release target for the server binary, not a primary platform.
