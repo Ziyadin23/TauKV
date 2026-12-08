@@ -91,3 +91,18 @@ Each entry: the decision, the alternatives considered, and why.
 - **Decision:** the child process is the `go test` binary itself, selected by an environment variable in `TestMain`. The operation stream is derived from a seed, so the parent can rebuild the model from the last acknowledged index alone.
 - **Alternatives:** a separate `cmd/` helper binary; streaming every key and value back to the parent.
 - **Why:** nothing extra to build, it runs under `go test -race`, and the parent knows exactly which single operation may be in flight when the kill lands.
+
+## D19. SCAN uses numeric cursors backed by a server-side table
+- **Decision:** `SCAN` returns keys in sorted order. Each cursor is a number mapped on the server to "the next key to return" (plus the END bound). The server keeps the 10,000 most recent cursors. `START`/`END` options limit the scan to a key range.
+- **Alternatives:** use the offset into the sorted key space as the cursor (simple, but O(offset) per call, so a full iteration is quadratic); return the next key itself as an opaque cursor string.
+- **Why:** `redis-cli --scan` parses the cursor as an unsigned 64-bit integer, so an opaque key string would break it. The table makes each call O(log n + COUNT) and stays compatible. The cost: a cursor older than the last 10,000 handed out returns an error.
+
+## D20. Server defaults: `127.0.0.1:6380`, `-sync=batch`
+- **Decision:** the server listens on localhost port 6380 by default and fsyncs the WAL every 100 ms.
+- **Alternatives:** `0.0.0.0:6379`; `-sync=always`.
+- **Why:** there is no authentication, so binding to localhost is the safe default (the Docker image overrides it). Port 6380 avoids clashing with a local Redis. Batched fsync matches Redis's default `appendfsync everysec` trade-off. `-sync=always` is one flag away.
+
+## D21. Simple semantics for DEL, EXISTS and DBSIZE
+- **Decision:** `DEL` and `EXISTS` look each key up to compute the count Redis returns. `DBSIZE` counts keys with a full scan.
+- **Alternatives:** maintain a live key counter (needs a read before every write, or a merge operator).
+- **Why:** an LSM tree does not know whether a write creates or replaces a key without reading it. The returned counts are exact only when no other client modifies the same keys at the same moment; the writes themselves are always correct. `DBSIZE` costs O(n), which is documented.

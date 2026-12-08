@@ -30,8 +30,16 @@
   Open, 170 on read, no wrong value returned), manifest, missing table, and
   corruption found by compaction (sticky error returned to writers).
 
+- Phase 5: hand-written RESP2 parser/writer (fuzzed); `taukv-server` with
+  PING, ECHO, GET, SET, DEL, EXISTS, MGET, MSET, DBSIZE, INFO, SCAN (sorted,
+  MATCH/COUNT plus START/END ranges, numeric cursors), SELECT 0, COMMAND,
+  CONFIG GET, QUIT; inline commands; pipelining; connection limit; graceful
+  shutdown on SIGINT/SIGTERM. Integration tests over real TCP. Verified with
+  redis-cli 7.4 (including `--scan`) and redis-benchmark 7.4 (SET, GET, PING,
+  MSET, pipelined `-P 16`).
+
 ## Next
-- Phase 5: Redis-compatible server.
+- Phase 6: benchmarks.
 
 ## Known issues
 - None known.
