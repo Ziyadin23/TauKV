@@ -300,7 +300,9 @@ which is an expected outcome of a crash during a write.
 `START`/`END` range options), plus the small set of commands `redis-cli` and
 `redis-benchmark` issue at startup (`COMMAND`, `CONFIG GET`, `SELECT 0`, `QUIT`).
 Pipelined commands are executed in order and replies are flushed when the input
-buffer is drained. The server has a connection limit and shuts down gracefully on
+buffer is drained. A run of consecutive pipelined `SET`s is committed as one
+batch (one WAL record, one fsync), like Redis's single fsync per event-loop
+iteration. The server has a connection limit and shuts down gracefully on
 SIGINT/SIGTERM (stop accepting, finish in-flight commands, close the DB).
 
 ## 13. Testing strategy

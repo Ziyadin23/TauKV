@@ -106,3 +106,13 @@ Each entry: the decision, the alternatives considered, and why.
 - **Decision:** `DEL` and `EXISTS` look each key up to compute the count Redis returns. `DBSIZE` counts keys with a full scan.
 - **Alternatives:** maintain a live key counter (needs a read before every write, or a merge operator).
 - **Why:** an LSM tree does not know whether a write creates or replaces a key without reading it. The returned counts are exact only when no other client modifies the same keys at the same moment; the writes themselves are always correct. `DBSIZE` costs O(n), which is documented.
+
+## D22. One `write(2)` per commit, no user-space WAL buffer
+- **Decision:** each commit (one batch, or one group of batches) reaches the operating system in a single `write(2)` before it is acknowledged, in every sync mode.
+- **Alternatives:** buffer WAL records in memory and write them out periodically in `SyncOff`/`SyncBatch` mode.
+- **Why:** with a user-space buffer, a process crash would lose acknowledged writes. Without one, the only difference between sync modes is what survives a power failure. This rule is easy to state and is checked by the crash test. The cost is one syscall per commit (about half of single-writer put time); group commit removes most of it under concurrency.
+
+## D23. Container image: Alpine, non-root, data in `/data`
+- **Decision:** a two-stage build produces a static binary (`CGO_ENABLED=0`) in an Alpine image. The server runs as an unprivileged user and listens on `0.0.0.0:6380` inside the container, with `/data` as a volume.
+- **Alternatives:** `scratch` or distroless images.
+- **Why:** Alpine keeps the image at about 12 MB and still offers a shell for debugging. A non-root user in a `/data` directory it owns works with named volumes without extra setup.

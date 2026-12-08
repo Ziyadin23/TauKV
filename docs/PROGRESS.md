@@ -46,8 +46,15 @@
   `docs/BENCHMARKS.md`. The server now commits pipelined runs of SET as one
   batch (8× faster pipelined SET with `-sync always`).
 
+- Phase 7: Dockerfile (static binary, Alpine, non-root, 11.6 MB image,
+  verified with podman incl. volume persistence and SIGTERM shutdown);
+  release workflow building Linux/macOS/Windows binaries on version tags;
+  final README; `v0.1.0` tagged.
+
 ## Next
-- Phase 7: Dockerfile, release workflow, `v0.1.0`, final README.
+- Root-cause the sequential-insert slowdown during compaction.
+- Lower-priority or fewer fsyncs for flushes/compactions under `-sync always`.
+- More than one frozen memtable and concurrent compactions to cut tail latency.
 
 ## Known issues
 - Sequential inserts are slower than random inserts while compaction runs
