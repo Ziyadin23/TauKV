@@ -134,3 +134,7 @@ func (it *Iterator) SeekGE(key []byte) { it.n = it.list.findGreaterOrEqual(key, 
 
 // Next moves to the next entry.
 func (it *Iterator) Next() { it.n = it.n.next[0].Load() }
+
+// Err always returns nil; it lets Iterator satisfy TauKV's internal iterator
+// interface.
+func (it *Iterator) Err() error { return nil }
