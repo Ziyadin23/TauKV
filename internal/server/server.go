@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -173,21 +174,32 @@ func (s *Server) handle(c net.Conn) {
 	}()
 	r := resp.NewReader(c)
 	w := resp.NewWriter(c)
+	var pending [][]byte // a command read ahead while batching SETs
 	for {
-		args, err := r.ReadCommand()
-		if err != nil {
-			var pe *resp.ProtocolError
-			if errors.As(err, &pe) {
-				w.Error("ERR " + pe.Error())
+		args := pending
+		pending = nil
+		if args == nil {
+			var err error
+			if args, err = r.ReadCommand(); err != nil {
+				s.connError(w, err)
+				return
 			}
-			w.Flush()
-			return
 		}
 		s.totalCmds.Add(1)
-		quit := s.exec(w, args)
+		var quit bool
+		if isPlainSet(args) && r.Buffered() > 0 {
+			var err error
+			pending, err = s.execSetRun(w, r, args)
+			if err != nil {
+				s.connError(w, err)
+				return
+			}
+		} else {
+			quit = s.exec(w, args)
+		}
 		// Pipelining: replies are flushed only once every command already
 		// received has been executed.
-		if quit || r.Buffered() == 0 {
+		if quit || (pending == nil && r.Buffered() == 0) {
 			if err := w.Flush(); err != nil {
 				return
 			}
@@ -196,4 +208,60 @@ func (s *Server) handle(c net.Conn) {
 			return
 		}
 	}
+}
+
+// connError answers a protocol error and flushes pending replies before the
+// connection is closed.
+func (s *Server) connError(w *resp.Writer, err error) {
+	var pe *resp.ProtocolError
+	if errors.As(err, &pe) {
+		w.Error("ERR " + pe.Error())
+	}
+	w.Flush()
+}
+
+func isPlainSet(args [][]byte) bool {
+	return len(args) == 3 && len(args[0]) == 3 && strings.EqualFold(string(args[0]), "set")
+}
+
+// Limits for combining pipelined SETs into one batch.
+const (
+	maxSetRun      = 1000
+	maxSetRunBytes = 1 << 20
+)
+
+// execSetRun commits a run of consecutive plain SET commands that are
+// already buffered (pipelined) as one atomic batch: one WAL record and, with
+// -sync=always, one fsync for the whole run, like Redis's fsync per event
+// loop iteration. Every SET in the run is answered with OK after the batch
+// commits. The first command that is not a plain SET is returned so the
+// caller runs it next, which keeps the order of effects and replies.
+func (s *Server) execSetRun(w *resp.Writer, r *resp.Reader, first [][]byte) (next [][]byte, readErr error) {
+	var b taukv.Batch
+	b.Put(first[1], first[2])
+	n, size := 1, len(first[1])+len(first[2])
+	for r.Buffered() > 0 && n < maxSetRun && size < maxSetRunBytes {
+		args, err := r.ReadCommand()
+		if err != nil {
+			readErr = err
+			break
+		}
+		if !isPlainSet(args) {
+			next = args
+			break
+		}
+		s.totalCmds.Add(1)
+		b.Put(args[1], args[2])
+		n++
+		size += len(args[1]) + len(args[2])
+	}
+	err := s.db.Write(&b)
+	for i := 0; i < n; i++ {
+		if err != nil {
+			dbError(w, err)
+		} else {
+			w.SimpleString("OK")
+		}
+	}
+	return next, readErr
 }

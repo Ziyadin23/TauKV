@@ -359,3 +359,43 @@ func TestGracefulShutdown(t *testing.T) {
 	}
 	t.Logf("%d of 2000 pipelined commands answered before shutdown", answered)
 }
+
+// TestPipelinedSetRuns checks that runs of pipelined SETs (which the server
+// commits as one batch) keep their order relative to other commands.
+func TestPipelinedSetRuns(t *testing.T) {
+	ts := startServer(t, Config{})
+	c := dial(t, ts.addr)
+	var buf []byte
+	var want []string
+	for i := 0; i < 300; i++ {
+		k := fmt.Sprintf("k%d", i%7)
+		buf = resp.AppendCommand(buf, "SET", k, fmt.Sprint(i))
+		want = append(want, "OK")
+		if i%10 == 9 {
+			buf = resp.AppendCommand(buf, "GET", k)
+			want = append(want, fmt.Sprintf("%q", fmt.Sprint(i)))
+		}
+		if i%50 == 49 {
+			buf = resp.AppendCommand(buf, "DEL", k)
+			want = append(want, "1")
+			buf = resp.AppendCommand(buf, "SET", "x", "y", "EX", "1") // an invalid SET ends a run too
+			want = append(want, "ERR(ERR syntax error (SET options are not supported))")
+		}
+	}
+	buf = resp.AppendCommand(buf, "SET", "last", "v")
+	want = append(want, "OK")
+	if _, err := c.conn.Write(buf); err != nil {
+		t.Fatal(err)
+	}
+	for i, w := range want {
+		if got := c.read().String(); got != w {
+			t.Fatalf("reply %d = %s, want %s", i, got, w)
+		}
+	}
+	if got := c.do("GET", "last"); got != `"v"` {
+		t.Fatalf("last = %s", got)
+	}
+	if got := c.do("INFO"); !strings.Contains(got, fmt.Sprintf("total_commands_processed:%d", len(want)+2)) {
+		t.Errorf("command count wrong in INFO")
+	}
+}
