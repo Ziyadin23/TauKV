@@ -238,14 +238,31 @@ func cmdCommand(s *Server, w *resp.Writer, args [][]byte) {
 	w.ArrayHeader(0)
 }
 
-// cmdConfig answers CONFIG GET with an empty list (redis-benchmark queries
-// a few settings on startup). Other subcommands are not supported.
+// configValues are the settings CONFIG GET reports; redis-benchmark asks
+// for these two on startup. TauKV always writes a log, so "appendonly" is
+// "yes", and it has no snapshotting, so "save" is empty.
+var configValues = [][2]string{{"save", ""}, {"appendonly", "yes"}}
+
+// cmdConfig implements CONFIG GET pattern [pattern ...]. Other subcommands
+// are not supported.
 func cmdConfig(s *Server, w *resp.Writer, args [][]byte) {
-	if strings.EqualFold(string(args[1]), "get") {
-		w.ArrayHeader(0)
+	if !strings.EqualFold(string(args[1]), "get") || len(args) < 3 {
+		w.Error("ERR CONFIG subcommand not supported")
 		return
 	}
-	w.Error("ERR CONFIG subcommand not supported")
+	var out []string
+	for _, kv := range configValues {
+		for _, p := range args[2:] {
+			if matchGlob(bytes.ToLower(p), []byte(kv[0])) {
+				out = append(out, kv[0], kv[1])
+				break
+			}
+		}
+	}
+	w.ArrayHeader(len(out))
+	for _, v := range out {
+		w.BulkString(v)
+	}
 }
 
 func cmdInfo(s *Server, w *resp.Writer, args [][]byte) {

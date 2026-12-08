@@ -111,7 +111,10 @@ func TestBasicCommands(t *testing.T) {
 		{[]string{"MSET", "a", "1", "b"}, "ERR(ERR wrong number of arguments for 'mset' command)"},
 		{[]string{"GET"}, "ERR(ERR wrong number of arguments for 'get' command)"},
 		{[]string{"COMMAND", "DOCS"}, "[]"},
-		{[]string{"CONFIG", "GET", "save"}, "[]"},
+		{[]string{"CONFIG", "GET", "save"}, `["save" ""]`},
+		{[]string{"CONFIG", "GET", "*"}, `["save" "" "appendonly" "yes"]`},
+		{[]string{"CONFIG", "GET", "maxmemory"}, "[]"},
+		{[]string{"CONFIG", "SET", "x", "y"}, "ERR(ERR CONFIG subcommand not supported)"},
 		{[]string{"FROB", "x"}, "ERR(ERR unknown command 'FROB', with args beginning with: 'x' )"},
 	}
 	for _, s := range steps {
