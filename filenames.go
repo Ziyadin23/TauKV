@@ -19,10 +19,11 @@ func logFileName(dir string, num uint64) string {
 	return filepath.Join(dir, fmt.Sprintf("%06d.log", num))
 }
 
-const (
-	manifestFileName = "MANIFEST"
-	lockFileName     = "LOCK"
-)
+func tableFileName(dir string, num uint64) string {
+	return filepath.Join(dir, fmt.Sprintf("%06d.sst", num))
+}
+
+const lockFileName = "LOCK"
 
 // parseFileName returns the type and number of a log or table file name.
 func parseFileName(name string) (fileType, uint64) {

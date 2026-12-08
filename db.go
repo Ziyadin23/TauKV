@@ -19,8 +19,11 @@ import (
 	"time"
 
 	"github.com/Ziyadin23/TauKV/internal/base"
+	"github.com/Ziyadin23/TauKV/internal/cache"
 	"github.com/Ziyadin23/TauKV/internal/fsutil"
+	"github.com/Ziyadin23/TauKV/internal/manifest"
 	"github.com/Ziyadin23/TauKV/internal/memtable"
+	"github.com/Ziyadin23/TauKV/internal/sstable"
 	"github.com/Ziyadin23/TauKV/internal/wal"
 )
 
@@ -31,48 +34,73 @@ type DB struct {
 	lock *os.File
 
 	// writeMu serialises writers: WAL appends, memtable inserts and memtable
-	// rotation.
+	// rotation. The current WAL is only replaced while it is held; the
+	// atomic pointer lets the background syncer read it without the lock.
 	writeMu sync.Mutex
-	wal     *wal.Writer // guarded by writeMu
-	walNum  uint64      // guarded by writeMu
+	wal     atomic.Pointer[wal.Writer]
 
 	// mu guards the fields below. It is held only to read or swap pointers,
-	// never during I/O.
+	// never during I/O. bgCond (on mu) is broadcast whenever a flush or
+	// compaction finishes or a background error occurs.
 	mu          sync.RWMutex
-	mem         *memtable.Memtable
+	bgCond      *sync.Cond
+	mem         *memtable.Memtable // active memtable
+	memLogNum   uint64             // WAL of the active memtable
+	imm         *memtable.Memtable // frozen memtable being flushed, or nil
+	immLogNum   uint64             // WAL of the frozen memtable
+	current     *version
+	logNumber   uint64 // oldest WAL still needed, as recorded in the manifest
 	nextFileNum uint64
 	bgErr       error
+	closing     bool
+
+	// manifestMu serialises version changes (flush and compaction installs).
+	manifestMu sync.Mutex
 
 	// lastSeq is the sequence number of the newest write visible to readers.
 	lastSeq atomic.Uint64
 	closed  atomic.Bool
 
+	cache      *cache.Cache
+	tableStats sstable.Stats
+	counters   counters
+
 	stop chan struct{}
 	bg   sync.WaitGroup
 }
 
-// Open opens the database in dir, creating it if needed, and recovers any
-// data in its write-ahead logs.
+// Open opens the database in dir, creating it if needed. Data in the
+// write-ahead logs is recovered and flushed to an SSTable.
 func Open(dir string, opts *Options) (*DB, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	lock, err := fsutil.Lock(lockFilePath(dir))
+	lock, err := fsutil.Lock(filepath.Join(dir, lockFileName))
 	if err != nil {
 		return nil, err
 	}
 	db := &DB{
-		dir:         dir,
-		opts:        opts.withDefaults(),
-		lock:        lock,
-		mem:         memtable.New(),
-		nextFileNum: 1,
-		stop:        make(chan struct{}),
+		dir:  dir,
+		opts: opts.withDefaults(),
+		lock: lock,
+		stop: make(chan struct{}),
+	}
+	db.bgCond = sync.NewCond(&db.mu)
+	if db.opts.BlockCacheSize > 0 {
+		db.cache = cache.New(db.opts.BlockCacheSize)
 	}
 	if err := db.recover(); err != nil {
+		if db.current != nil {
+			db.closeTables()
+		}
+		if w := db.wal.Load(); w != nil {
+			w.Close()
+		}
 		lock.Close()
 		return nil, err
 	}
+	db.bg.Add(1)
+	go db.flushLoop()
 	if db.opts.Sync == SyncBatch {
 		db.bg.Add(1)
 		go db.syncLoop()
@@ -80,11 +108,41 @@ func Open(dir string, opts *Options) (*DB, error) {
 	return db, nil
 }
 
-func lockFilePath(dir string) string { return filepath.Join(dir, lockFileName) }
-
-// recover replays the write-ahead logs found in the directory into the
-// memtable and starts a new log.
+// recover loads the manifest, opens the live tables, replays the WALs, flushes
+// the recovered data to L0, starts a new WAL and removes obsolete files.
 func (db *DB) recover() error {
+	m, err := manifest.Read(db.dir)
+	if err != nil {
+		return err
+	}
+	if m == nil {
+		m = &manifest.Manifest{NextFileNum: 1}
+	}
+	db.nextFileNum = m.NextFileNum
+	db.logNumber = m.LogNumber
+	db.lastSeq.Store(m.LastSeq)
+
+	var levels [numLevels][]*fileMeta
+	for _, mf := range m.Files {
+		f, err := db.openTable(mf.Num, mf.Size, mf.Smallest, mf.Largest)
+		if err != nil {
+			for _, files := range levels {
+				for _, f := range files {
+					f.reader.Close()
+				}
+			}
+			if errors.Is(err, os.ErrNotExist) {
+				return base.Corruptf("table %06d listed in manifest is missing", mf.Num)
+			}
+			return fmt.Errorf("open table %06d: %w", mf.Num, err)
+		}
+		levels[mf.Level] = append(levels[mf.Level], f)
+	}
+	for level := range levels {
+		sortLevel(level, levels[level])
+	}
+	db.current = newVersion(levels)
+
 	entries, err := os.ReadDir(db.dir)
 	if err != nil {
 		return err
@@ -96,22 +154,42 @@ func (db *DB) recover() error {
 			continue
 		}
 		db.nextFileNum = max(db.nextFileNum, num+1)
-		if t == fileTypeLog {
+		if t == fileTypeLog && num >= db.logNumber {
 			logs = append(logs, num)
 		}
 	}
 	slices.Sort(logs)
+	mem := memtable.New()
 	for i, num := range logs {
-		if err := db.replayLog(num, i == len(logs)-1); err != nil {
+		if err := db.replayLog(mem, num, i == len(logs)-1); err != nil {
 			return err
 		}
 	}
-	return db.newLog()
+
+	var edit versionEdit
+	if !mem.Empty() {
+		f, err := db.writeLevel0Table(mem)
+		if err != nil {
+			return err
+		}
+		edit.addFile(0, f)
+	}
+	w, num, err := db.newLog()
+	if err != nil {
+		return err
+	}
+	db.wal.Store(w)
+	db.mem, db.memLogNum = memtable.New(), num
+	edit.logNumber = num
+	if err := db.logAndApply(&edit, nil); err != nil {
+		return err
+	}
+	return db.removeObsoleteFiles()
 }
 
-// replayLog applies the records of one log file to the memtable. A torn
-// final record in the newest log is cut off so the log is clean afterwards.
-func (db *DB) replayLog(num uint64, newest bool) error {
+// replayLog applies the records of one WAL file to mem. A torn final record
+// in the newest log is cut off so the file is clean afterwards.
+func (db *DB) replayLog(mem *memtable.Memtable, num uint64, newest bool) error {
 	path := logFileName(db.dir, num)
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -119,7 +197,7 @@ func (db *DB) replayLog(num uint64, newest bool) error {
 	}
 	valid, err := wal.Decode(data, newest, func(payload []byte) error {
 		first, count, err := decodeBatch(payload, func(seq uint64, kind base.Kind, key, value []byte) {
-			db.mem.Add(seq, kind, key, value)
+			mem.Add(seq, kind, key, value)
 		})
 		if err != nil {
 			return err
@@ -133,9 +211,7 @@ func (db *DB) replayLog(num uint64, newest bool) error {
 		return fmt.Errorf("replay %s: %w", path, err)
 	}
 	if valid < len(data) {
-		if err := truncateFile(path, int64(valid)); err != nil {
-			return err
-		}
+		return truncateFile(path, int64(valid))
 	}
 	return nil
 }
@@ -155,22 +231,112 @@ func truncateFile(path string, size int64) error {
 	return err
 }
 
-// newLog creates a new WAL file and makes it current. Requires writeMu (or
-// exclusive access during Open).
-func (db *DB) newLog() error {
-	db.mu.Lock()
-	num := db.nextFileNum
-	db.nextFileNum++
-	db.mu.Unlock()
-	w, err := wal.Create(logFileName(db.dir, num))
+// removeObsoleteFiles deletes WALs older than the log number, tables not in
+// the current version, and leftover temporary files. Called during Open.
+func (db *DB) removeObsoleteFiles() error {
+	live := map[uint64]bool{}
+	for _, files := range db.current.levels {
+		for _, f := range files {
+			live[f.num] = true
+		}
+	}
+	entries, err := os.ReadDir(db.dir)
 	if err != nil {
 		return err
 	}
+	for _, e := range entries {
+		name := e.Name()
+		t, num := parseFileName(name)
+		obsolete := (t == fileTypeLog && num < db.logNumber) ||
+			(t == fileTypeTable && !live[num]) ||
+			name == manifest.FileName+".tmp"
+		if obsolete {
+			if err := os.Remove(filepath.Join(db.dir, name)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (db *DB) newFileNum() uint64 {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	n := db.nextFileNum
+	db.nextFileNum++
+	return n
+}
+
+// newLog creates a new WAL file and returns it with its number.
+func (db *DB) newLog() (*wal.Writer, uint64, error) {
+	num := db.newFileNum()
+	w, err := wal.Create(logFileName(db.dir, num))
+	if err != nil {
+		return nil, 0, err
+	}
 	if err := fsutil.SyncDir(db.dir); err != nil {
 		w.Close()
+		return nil, 0, err
+	}
+	return w, num, nil
+}
+
+func (db *DB) writerOptions() sstable.WriterOptions {
+	return sstable.WriterOptions{BlockSize: db.opts.BlockSize, BloomBitsPerKey: db.opts.BloomBitsPerKey}
+}
+
+// openTable opens an SSTable file as a fileMeta with no references.
+func (db *DB) openTable(num, size uint64, smallest, largest []byte) (*fileMeta, error) {
+	path := tableFileName(db.dir, num)
+	r, err := sstable.Open(path, num, db.cache, &db.tableStats)
+	if err != nil {
+		return nil, err
+	}
+	return &fileMeta{num: num, size: size, smallest: smallest, largest: largest, reader: r, path: path}, nil
+}
+
+// logAndApply builds the next version from the current one and the edit,
+// writes it to the manifest and installs it. install, if not nil, runs under
+// db.mu together with the swap. Waiters on bgCond are woken.
+func (db *DB) logAndApply(edit *versionEdit, install func()) error {
+	db.manifestMu.Lock()
+	defer db.manifestMu.Unlock()
+
+	db.mu.RLock()
+	next := db.current.apply(edit)
+	logNumber := db.logNumber
+	if edit.logNumber != 0 {
+		logNumber = edit.logNumber
+	}
+	m := &manifest.Manifest{
+		NextFileNum: db.nextFileNum,
+		LogNumber:   logNumber,
+		LastSeq:     db.lastSeq.Load(),
+		Files:       next.manifestFiles(),
+	}
+	db.mu.RUnlock()
+
+	if err := manifest.Write(db.dir, m); err != nil {
+		// Drop the new version without deleting any file: the files it
+		// added are not referenced anywhere and are cleaned up on Open.
+		for _, files := range next.levels {
+			for _, f := range files {
+				f.refs.Add(-1)
+			}
+		}
 		return err
 	}
-	db.wal, db.walNum = w, num
+
+	db.mu.Lock()
+	prev := db.current
+	db.current = next
+	db.logNumber = logNumber
+	if install != nil {
+		install()
+	}
+	db.bgCond.Broadcast()
+	db.mu.Unlock()
+	prev.unref()
 	return nil
 }
 
@@ -184,10 +350,7 @@ func (db *DB) syncLoop() {
 		case <-db.stop:
 			return
 		case <-t.C:
-			db.writeMu.Lock()
-			w := db.wal
-			db.writeMu.Unlock()
-			if err := w.Sync(); err != nil {
+			if err := db.wal.Load().Sync(); err != nil {
 				db.setBgErr(err)
 			}
 		}
@@ -199,13 +362,8 @@ func (db *DB) setBgErr(err error) {
 	if db.bgErr == nil {
 		db.bgErr = err
 	}
+	db.bgCond.Broadcast()
 	db.mu.Unlock()
-}
-
-func (db *DB) backgroundError() error {
-	db.mu.RLock()
-	defer db.mu.RUnlock()
-	return db.bgErr
 }
 
 // Put sets the value for key.
@@ -222,8 +380,8 @@ func (db *DB) Delete(key []byte) error {
 	return db.Write(&b)
 }
 
-// Write applies all operations in b atomically: after a crash either all or
-// none of them are present.
+// Write applies all operations in b atomically: readers see all or none of
+// them, and after a crash either all or none of them are present.
 func (db *DB) Write(b *Batch) error {
 	if b.err != nil {
 		return b.err
@@ -239,7 +397,7 @@ func (db *DB) Write(b *Batch) error {
 	if db.closed.Load() {
 		return ErrClosed
 	}
-	if err := db.backgroundError(); err != nil {
+	if err := db.makeRoomForWrite(); err != nil {
 		return err
 	}
 
@@ -248,18 +406,19 @@ func (db *DB) Write(b *Batch) error {
 		return errors.New("taukv: sequence numbers exhausted")
 	}
 	data := b.encode(seq)
-	if err := db.wal.Append(data); err != nil {
+	w := db.wal.Load()
+	if err := w.Append(data); err != nil {
 		// The log may now end in a partial record; refuse further writes.
 		db.setBgErr(err)
 		return err
 	}
 	if db.opts.Sync == SyncAlways {
-		if err := db.wal.Sync(); err != nil {
+		if err := w.Sync(); err != nil {
 			db.setBgErr(err)
 			return err
 		}
 	}
-	mem := db.mem
+	mem := db.mem // only replaced under writeMu, which we hold
 	if _, _, err := decodeBatch(data, func(seq uint64, kind base.Kind, key, value []byte) {
 		mem.Add(seq, kind, key, value)
 	}); err != nil {
@@ -267,7 +426,48 @@ func (db *DB) Write(b *Batch) error {
 	}
 	// Publishing lastSeq makes the whole batch visible at once.
 	db.lastSeq.Store(seq + uint64(b.count) - 1)
+	db.counters.userBytes.Add(int64(len(data) - batchHeaderLen))
+	db.counters.walBytes.Add(int64(len(data) + wal.HeaderLen))
 	return nil
+}
+
+// makeRoomForWrite rotates the memtable when it is full, stalling while the
+// previous memtable is still being flushed.
+// Requires writeMu.
+func (db *DB) makeRoomForWrite() error {
+	db.mu.Lock()
+	for {
+		switch {
+		case db.bgErr != nil:
+			err := db.bgErr
+			db.mu.Unlock()
+			return err
+		case db.mem.ApproximateSize() < db.opts.MemtableSize:
+			db.mu.Unlock()
+			return nil
+		case db.imm != nil:
+			db.counters.writeStalls.Add(1)
+			db.bgCond.Wait()
+		default:
+			db.mu.Unlock()
+			w, num, err := db.newLog()
+			if err != nil {
+				db.setBgErr(err)
+				return err
+			}
+			old := db.wal.Swap(w)
+			if err := old.Close(); err != nil {
+				db.setBgErr(err)
+				return err
+			}
+			db.mu.Lock()
+			db.imm, db.immLogNum = db.mem, db.memLogNum
+			db.mem, db.memLogNum = memtable.New(), num
+			db.bgCond.Broadcast() // wake the flusher
+			db.mu.Unlock()
+			return nil
+		}
+	}
 }
 
 // Get returns the value for key, or ErrNotFound. The returned slice is a copy
@@ -276,21 +476,45 @@ func (db *DB) Get(key []byte) ([]byte, error) {
 	if db.closed.Load() {
 		return nil, ErrClosed
 	}
+	// Load the snapshot before the state: everything up to seq is then
+	// guaranteed to be in mem, imm or the version (see docs/PLAN.md).
 	seq := db.lastSeq.Load()
 	db.mu.RLock()
-	mem := db.mem
+	mem, imm, v := db.mem, db.imm, db.current
+	v.ref()
 	db.mu.RUnlock()
-	if v, kind, ok := mem.Get(key, seq); ok {
-		if kind == base.KindDelete {
-			return nil, ErrNotFound
-		}
-		return slices.Clone(v), nil
+	defer v.unref()
+
+	value, kind, found := mem.Get(key, seq)
+	if !found && imm != nil {
+		value, kind, found = imm.Get(key, seq)
 	}
-	return nil, ErrNotFound
+	if !found {
+		var err error
+		if value, kind, found, err = v.get(key, seq); err != nil {
+			return nil, err
+		}
+	}
+	if !found || kind == base.KindDelete {
+		return nil, ErrNotFound
+	}
+	return slices.Clone(value), nil
 }
 
-// Close flushes the log and releases the database. It is safe to call more
-// than once.
+// closeTables closes the readers of every table in the current version
+// without deleting any file.
+func (db *DB) closeTables() {
+	for _, files := range db.current.levels {
+		for _, f := range files {
+			f.reader.Close()
+		}
+	}
+}
+
+// Close waits for background work to finish, syncs the WAL and releases the
+// database. Unflushed data stays in the WAL and is recovered by the next
+// Open. Iterators must be closed before Close. Calling Close more than once
+// is safe.
 func (db *DB) Close() error {
 	db.writeMu.Lock()
 	if db.closed.Swap(true) {
@@ -298,10 +522,16 @@ func (db *DB) Close() error {
 		return nil
 	}
 	db.writeMu.Unlock()
+
+	db.mu.Lock()
+	db.closing = true
+	db.bgCond.Broadcast()
+	db.mu.Unlock()
 	close(db.stop)
 	db.bg.Wait()
 
-	err := db.wal.Close()
+	err := db.wal.Load().Close()
+	db.closeTables()
 	if cerr := db.lock.Close(); err == nil {
 		err = cerr
 	}
