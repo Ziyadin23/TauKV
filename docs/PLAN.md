@@ -131,7 +131,8 @@ WAL file:
 
 * fewer than 12 bytes left, or a header that is all zero bytes → end of log;
 * a valid header whose payload runs past end of file → torn write, discard;
-* a payload checksum mismatch on the **last** record of the file → torn write, discard;
+* a payload checksum mismatch on the **last** record of the file (damage to its
+  payload or to its payload-checksum field) → torn write, discard;
 * any other checksum mismatch (bad header CRC with non-zero bytes, or a bad
   payload followed by more data), or any damage in an older WAL file →
   `ErrCorruption`, `Open` fails.

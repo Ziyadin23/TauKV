@@ -7,8 +7,16 @@
   `Write(Batch)`/`Close`; fsync policies (always / batch / off); directory lock;
   unit and fuzz tests (skip list, WAL decoder, batch decoder); CI.
 
+- Phase 2: SSTable format (data blocks, sparse index, Bloom filter, footer,
+  CRC32-C on every block); hand-written Bloom filter; LRU block cache;
+  background flush of a frozen memtable while a new one takes writes; read
+  path active → frozen → L0 newest-first with Bloom skips; tombstones;
+  manifest with atomic rewrite (moved forward from Phase 3, see D13);
+  reference-counted versions; engine statistics.
+
 ## Next
-- Phase 2: SSTables, Bloom filters, background flush, block cache.
+- Phase 3: leveled compaction, range iterator (`Scan`), model tests.
 
 ## Known issues
-- The memtable is never flushed yet, so all data must fit in memory (fixed in Phase 2).
+- No compaction yet: L0 grows without bound and point reads slow down as it
+  grows (fixed in Phase 3).

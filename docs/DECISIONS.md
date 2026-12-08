@@ -61,3 +61,13 @@ Each entry: the decision, the alternatives considered, and why.
 - **Decision:** the directory LOCK file uses `flock(2)` on Unix and is a no-op on other platforms.
 - **Alternatives:** `LockFileEx` through `golang.org/x/sys`.
 - **Why:** the engine uses the standard library only. Windows is a release target for the server binary, not a primary platform.
+
+## D13. Manifest delivered with flushing (Phase 2), not with compaction
+- **Decision:** the manifest was built in Phase 2, together with memtable flushing.
+- **Alternatives:** in Phase 2, find live SSTables by listing the directory, and add the manifest in Phase 3.
+- **Why:** once a flush deletes a WAL, its data exists only in an SSTable. Recovery must then know exactly which tables are live and the highest persisted sequence number. Listing the directory cannot tell a finished table from a half-written one without extra machinery that Phase 3 would throw away.
+
+## D14. Flushes drop shadowed versions
+- **Decision:** a memtable flush writes only the newest version of each key, tombstones included.
+- **Alternatives:** write every version, and leave pruning to compaction.
+- **Why:** older versions are needed only by readers whose snapshot predates the newer write. Those readers hold a reference to the memtable itself, not to the new table, so the older versions can be dropped. This shrinks L0 files when the workload overwrites keys.
