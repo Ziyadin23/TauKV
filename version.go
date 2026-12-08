@@ -91,6 +91,13 @@ func (e *versionEdit) addFile(level int, f *fileMeta) {
 	e.added[level] = append(e.added[level], f)
 }
 
+func (e *versionEdit) deleteFile(num uint64) {
+	if e.deleted == nil {
+		e.deleted = make(map[uint64]bool)
+	}
+	e.deleted[num] = true
+}
+
 // apply returns a new version: v with the edit applied.
 func (v *version) apply(e *versionEdit) *version {
 	var levels [numLevels][]*fileMeta

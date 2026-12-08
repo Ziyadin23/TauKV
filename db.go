@@ -53,6 +53,9 @@ type DB struct {
 	nextFileNum uint64
 	bgErr       error
 	closing     bool
+	// compactPointer[level] is the largest user key of the last file
+	// compacted from level, for round-robin file selection.
+	compactPointer [numLevels][]byte
 
 	// manifestMu serialises version changes (flush and compaction installs).
 	manifestMu sync.Mutex
@@ -105,6 +108,7 @@ func Open(dir string, opts *Options) (*DB, error) {
 		db.bg.Add(1)
 		go db.syncLoop()
 	}
+	db.startCompactor()
 	return db, nil
 }
 
@@ -432,7 +436,7 @@ func (db *DB) Write(b *Batch) error {
 }
 
 // makeRoomForWrite rotates the memtable when it is full, stalling while the
-// previous memtable is still being flushed.
+// previous memtable is still being flushed or L0 has too many files.
 // Requires writeMu.
 func (db *DB) makeRoomForWrite() error {
 	db.mu.Lock()
@@ -445,7 +449,8 @@ func (db *DB) makeRoomForWrite() error {
 		case db.mem.ApproximateSize() < db.opts.MemtableSize:
 			db.mu.Unlock()
 			return nil
-		case db.imm != nil:
+		case db.imm != nil,
+			!db.opts.DisableCompaction && len(db.current.levels[0]) >= db.opts.L0StopTrigger:
 			db.counters.writeStalls.Add(1)
 			db.bgCond.Wait()
 		default:

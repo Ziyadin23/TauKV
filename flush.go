@@ -49,8 +49,7 @@ func (db *DB) flush(imm *memtable.Memtable, immLog uint64) error {
 		return err
 	}
 	db.counters.flushes.Add(1)
-	os.Remove(logFileName(db.dir, immLog))
-	db.maybeScheduleCompaction()
+	removeFile(logFileName(db.dir, immLog))
 	return nil
 }
 
@@ -84,5 +83,6 @@ func (db *DB) writeLevel0Table(mem *memtable.Memtable) (*fileMeta, error) {
 	return db.openTable(num, meta.Size, meta.Smallest, meta.Largest)
 }
 
-// maybeScheduleCompaction is replaced by the compactor in compaction.go.
-func (db *DB) maybeScheduleCompaction() {}
+// removeFile deletes a file that is no longer needed. Failures are ignored:
+// leftover files are removed by the next Open.
+func removeFile(path string) { _ = os.Remove(path) }
