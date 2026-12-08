@@ -1,0 +1,10 @@
+# Binaries and build output
+/taukv-server
+/bin/
+/dist/
+*.exe
+*.test
+
+# Profiles and coverage
+*.out
+*.prof
