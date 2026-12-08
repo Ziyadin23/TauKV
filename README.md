@@ -1,9 +1,314 @@
 # TauKV
 
-An LSM-tree key-value storage engine in Go with a Redis-compatible server.
+[![CI](https://github.com/Ziyadin23/TauKV/actions/workflows/ci.yml/badge.svg)](https://github.com/Ziyadin23/TauKV/actions/workflows/ci.yml)
 
-Work in progress. See [docs/PLAN.md](docs/PLAN.md) for the design.
+TauKV is an LSM-tree key-value storage engine written in Go, plus a server
+that speaks the Redis protocol (RESP2) so `redis-cli`, `redis-benchmark` and
+Redis client libraries can talk to it.
+
+- **Embeddable engine** (`import "github.com/Ziyadin23/TauKV"`): byte-string
+  keys and values, kept in sorted order, with point reads, atomic batches and
+  range scans over consistent snapshots.
+- **Standard library only.** The skip list, write-ahead log, SSTable format,
+  Bloom filter, LRU block cache, manifest, k-way merge and leveled compaction
+  are all implemented here.
+- **Crash-safe.** Every on-disk structure carries a CRC32-C checksum. A
+  crash-test harness SIGKILLs a writing process 1,000 times and checks that
+  every acknowledged write survives and nothing corrupted is ever returned.
+- **Redis-compatible server** (`taukv-server`): `GET`, `SET`, `DEL`, `EXISTS`,
+  `MGET`, `MSET`, `SCAN` (in sorted order, with key ranges), `DBSIZE`, `INFO`,
+  `PING`, with pipelining and graceful shutdown.
+
+## Quick start
+
+### Docker
+
+```sh
+docker build -t taukv .
+docker run --rm -p 6380:6380 -v taukv-data:/data taukv
+```
+
+### go install
+
+```sh
+go install github.com/Ziyadin23/TauKV/cmd/taukv-server@latest
+taukv-server -dir ./data            # listens on 127.0.0.1:6380
+```
+
+Prebuilt binaries for Linux, macOS and Windows are attached to each
+[release](https://github.com/Ziyadin23/TauKV/releases).
+
+Server flags:
+
+| flag | default | meaning |
+|------|---------|---------|
+| `-addr` | `127.0.0.1:6380` | listen address (there is no authentication; keep it private) |
+| `-dir` | `taukv-data` | database directory |
+| `-sync` | `batch` | WAL fsync policy: `always`, `batch` or `off` (see [crash safety](#crash-safety)) |
+| `-sync-interval` | `100ms` | fsync period for `-sync=batch` |
+| `-maxclients` | `10000` | connection limit |
+| `-memtable-size` | `4194304` | bytes buffered in memory before a flush |
+| `-cache-size` | `67108864` | block cache size in bytes |
+| `-bloom-bits` | `10` | Bloom filter bits per key (negative disables) |
+
+### redis-cli
+
+```console
+$ redis-cli -p 6380
+127.0.0.1:6380> SET user:1 alice
+OK
+127.0.0.1:6380> MSET user:2 bob user:3 carol item:1 lamp
+OK
+127.0.0.1:6380> MGET user:1 user:9
+1) "alice"
+2) (nil)
+127.0.0.1:6380> SCAN 0 MATCH user:* COUNT 100
+1) "0"
+2) 1) "user:1"
+   2) "user:2"
+   3) "user:3"
+127.0.0.1:6380> SCAN 0 START user:2 END user:3
+1) "0"
+2) 1) "user:2"
+```
+
+`SCAN` returns keys in sorted order. Besides `MATCH` and `COUNT` it accepts
+two TauKV extensions, `START key` and `END key`, that limit the scan to the
+range `[START, END)`. Cursors are numbers, so `redis-cli --scan` works too.
+
+## Embedding
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"log"
+
+	taukv "github.com/Ziyadin23/TauKV"
+)
+
+func main() {
+	db, err := taukv.Open("data", &taukv.Options{Sync: taukv.SyncAlways})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+
+	if err := db.Put([]byte("fruit:apple"), []byte("red")); err != nil {
+		log.Fatal(err)
+	}
+
+	// Batches are atomic: readers and crash recovery see all or nothing.
+	var b taukv.Batch
+	b.Put([]byte("fruit:banana"), []byte("yellow"))
+	b.Put([]byte("fruit:cherry"), []byte("dark red"))
+	b.Delete([]byte("fruit:apple"))
+	if err := db.Write(&b); err != nil {
+		log.Fatal(err)
+	}
+
+	if _, err := db.Get([]byte("fruit:apple")); errors.Is(err, taukv.ErrNotFound) {
+		fmt.Println("apple is gone")
+	}
+
+	// Range scan over [start, end) on a consistent snapshot.
+	it := db.Scan([]byte("fruit:"), []byte("fruit;"))
+	defer it.Close()
+	for it.Next() {
+		fmt.Printf("%s = %s\n", it.Key(), it.Value())
+	}
+	if err := it.Err(); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+The zero value of `Options` is valid. The fields you are most likely to
+change are `Sync`, `MemtableSize`, `BloomBitsPerKey` and `BlockCacheSize`; see
+[options.go](options.go). `db.Stats()` reports level sizes, flush and
+compaction counts, cache hits, Bloom filter savings and write amplification.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph clients
+        RC[redis-cli / clients] -- RESP2 over TCP --> SRV[taukv-server]
+        APP[Go program]
+    end
+    SRV --> API
+    APP --> API
+    API[taukv API<br/>Put · Get · Delete · Write · Scan]
+    API -- 1 append --> WAL[(WAL<br/>NNNNNN.log)]
+    API -- 2 insert --> MEM[active memtable<br/>skip list]
+    MEM -- full: freeze --> IMM[frozen memtable]
+    IMM -- background flush --> L0
+    subgraph SSTables
+        L0[L0 · overlapping files] -- compaction --> L1[L1 · sorted, 10 MiB]
+        L1 -- compaction --> L2[L2 · 100 MiB] -- … --> L6[L6]
+    end
+    MAN[(MANIFEST<br/>live files, log number)] -.-> SSTables
+    CACHE[LRU block cache] -.-> SSTables
+```
+
+**Write path:** a write is appended to the write-ahead log (one `write(2)`;
+concurrent writers are combined into one record and share one fsync), then
+inserted into the active memtable, a lock-free skip list. When the memtable
+reaches its size limit it is frozen, a new memtable and WAL take over, and a
+background goroutine writes the frozen memtable to an L0 SSTable.
+
+**Read path:** active memtable → frozen memtable → L0 files newest to oldest →
+one file per deeper level. A table whose Bloom filter rules the key out is
+skipped without reading any block. Data blocks go through an LRU cache.
+
+**Compaction:** leveled. When L0 has 4 files they are merged with the
+overlapping L1 files; when a deeper level exceeds its size budget (10× the
+level above) one of its files is merged into the next level. Merging is a
+k-way merge with `container/heap`; overwritten values are dropped, and
+tombstones are dropped once no deeper level can hold the key.
+
+**Concurrency:** readers never take a lock during I/O and never wait for
+compaction: they pin an immutable *version* (the set of live files) with a
+reference count, and files are deleted only when the last version using them
+is released. Every write gets a sequence number, so `Get` and `Scan` read a
+consistent snapshot. The locking model is documented in
+[docs/PLAN.md](docs/PLAN.md#10-concurrency-model).
+
+## File formats
+
+All integers are little-endian; all checksums are CRC32-C.
+
+| file | layout |
+|------|--------|
+| `NNNNNN.log` (WAL) | records of `length u32 · CRC(length) u32 · CRC(payload) u32 · payload`; a payload is an atomic batch `seq u64 · count u32 · ops` |
+| `NNNNNN.sst` (SSTable) | `data blocks · Bloom filter block · index block · 48-byte footer`; every block is followed by its CRC; the index has one entry per data block (its last key and location) |
+| `MANIFEST` | the live files of each level with their key ranges, the next file number, the oldest WAL still needed and the last sequence number, followed by a CRC; rewritten atomically (write temp file, fsync, rename, fsync directory) |
+
+Keys inside the engine are *internal keys*: the user key followed by 8 bytes
+holding `sequence << 8 | kind`, where kind is set or delete. The full byte-level
+specification is in [docs/PLAN.md](docs/PLAN.md).
+
+## Crash safety
+
+Every acknowledged write has been handed to the operating system with
+`write(2)` before `Put` returns, so **a process crash never loses an
+acknowledged write in any mode**. The fsync policy decides what survives a
+power failure or kernel crash:
+
+| `Options.Sync` / `-sync` | fsync | survives power loss |
+|--------------------------|-------|---------------------|
+| `SyncAlways` / `always` | before every write is acknowledged (shared by concurrent writers) | every acknowledged write |
+| `SyncBatch` / `batch` | every `SyncInterval` (100 ms) in the background | all but the last interval |
+| `SyncOff` / `off` | never for the WAL; the OS decides | not guaranteed |
+
+SSTables and the manifest are always fsynced before the WAL they replace is
+deleted, whatever the mode.
+
+On recovery a torn final WAL record — the expected result of a crash during a
+write — is discarded. Any other checksum mismatch, in any file, is reported as
+an error wrapping `taukv.ErrCorruption`; damaged bytes are never returned as
+data. A corruption found by a background compaction stops further writes
+(they return the error) while reads continue.
+
+### How this is tested
+
+- **Crash test** ([crash_test.go](crash_test.go)): a child process applies a
+  seeded stream of writes and reports each acknowledged one; the parent kills
+  it with SIGKILL at a random moment (during writes, flushes, compactions or
+  recovery), reopens the database and requires its contents to equal the
+  model exactly, allowing only the one in-flight write to be present or not.
+  **1,000 kill cycles, 498,195 acknowledged operations verified, 0 lost, 0
+  corrupted.** The test runs on every push in CI.
+- **Corruption tests** ([corruption_test.go](corruption_test.go)): random byte
+  flips in WAL files (every flip is reported or, in the final record, dropped
+  as a torn write), SSTables (200/200 detected, at Open or on read, never a
+  wrong value), the manifest, a missing table, and corruption met during
+  compaction.
+- **Model tests**: random puts, deletes and batches checked against a Go map
+  while flushes, compactions and reopens happen.
+- **Fuzz tests** for the skip list, WAL decoder, batch decoder, SSTable reader,
+  RESP parser and glob matcher. Everything runs with `-race`.
+
+## Benchmarks
+
+Measured on a laptop (Ryzen 7 5800H, QLC NVMe, btrfs) with `redis-benchmark`
+against TauKV and Redis 7.4 on the same machine (50 connections, 100-byte
+values, median of 3 runs):
+
+| test | TauKV `-sync batch` | Redis AOF `everysec` | TauKV `-sync always` | Redis AOF `always` |
+|------|--------------------:|---------------------:|---------------------:|-------------------:|
+| SET | 102k req/s | 77k | 7.6k | 10.6k |
+| GET | 182k | 87k | 138k | 71k |
+| SET, pipeline 16 | 666k | 456k | 90k | 127k |
+| GET, pipeline 16 | 1.45M | 727k | 941k | 533k |
+
+TauKV wins on throughput because it executes commands on all cores while
+Redis uses one thread. Redis wins when every write is fsynced, because
+TauKV's flushes and compactions add fsyncs of their own, and Redis has much
+steadier tail latency. Engine numbers: Bloom filters avoid 99% of disk reads
+for missing keys (8× faster lookups); write amplification is 3.3 for
+sequential and 7.4 for random inserts (WAL included).
+
+Full numbers, commands and analysis: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+## Design decisions
+
+Each important decision is recorded with its alternatives in
+[docs/DECISIONS.md](docs/DECISIONS.md). The main ones:
+
+- **Sequence numbers in every key** give snapshot reads and let the skip list
+  be append-only and lock-free for readers.
+- **A full-snapshot manifest** rewritten atomically, instead of an append-only
+  edit log: simpler recovery for a small cost per flush.
+- **A WAL header with its own checksum**, so a damaged length is reported as
+  corruption instead of being mistaken for the end of the log.
+- **Group commit**: concurrent writers share one WAL record and one fsync;
+  the server also commits a pipelined run of `SET`s as one batch.
+- **Reference-counted versions** so compaction never blocks or breaks readers.
+- **Numeric `SCAN` cursors backed by a server-side table**, so `SCAN` is
+  sorted and O(log n) per page while `redis-cli --scan` still works.
+
+## Known limitations
+
+- Single node, no replication; one database (`SELECT 0` only).
+- No expiry (`EX`/`PX`), conditional `SET` (`NX`/`XX`), or data types other
+  than strings; `SET` options return an error.
+- No authentication or TLS; the server binds to localhost by default.
+- `DBSIZE` scans every key (O(n)); `DEL`/`EXISTS` counts are computed with a
+  lookup per key and are exact only without concurrent writers to those keys.
+- `SCAN` cursors are kept in a server-side table of the 10,000 most recent; an
+  older cursor returns an error.
+- Data blocks are neither compressed nor prefix-encoded.
+- Compaction runs one job at a time; sustained heavy writes can stall
+  briefly while L0 is full.
+- Keys are at most 64 KiB and values at most 64 MiB.
+- File locking (preventing two processes from opening one directory) is
+  implemented on Unix only.
+
+## Project layout
+
+```
+.                      package taukv: DB, Batch, Iterator, Options, compaction, recovery
+cmd/taukv-server/      server binary
+internal/base          internal key encoding and comparator
+internal/memtable      skip list and memtable
+internal/wal           write-ahead log
+internal/sstable       SSTable writer and reader
+internal/bloom         Bloom filter
+internal/cache         LRU block cache
+internal/manifest      manifest encoding and atomic writes
+internal/iterator      k-way merging iterator
+internal/resp          RESP2 protocol
+internal/server        command handling
+docs/                  PLAN, DECISIONS, PROGRESS, BENCHMARKS
+```
+
+Development: `go vet ./... && staticcheck ./... && go test -race ./...`
+(the crash test runs unless `-short` is given; `scripts/fuzz.sh` runs every
+fuzz target).
 
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE).
