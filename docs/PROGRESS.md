@@ -21,9 +21,17 @@
   engine against a map under random operations, flushes, compactions and
   reopens.
 
+- Phase 4: group commit (1600 concurrent SyncAlways writes → 175 fsyncs);
+  documented locking model; test proving reads/writes proceed while a
+  compaction is held; SIGKILL crash harness — **1000 kill cycles, 498,195
+  acknowledged operations verified, 0 lost or corrupted** (run with `-race`,
+  also in CI); corruption tests: random byte flips in WAL (295/300 reported,
+  5/300 dropped as torn final record), SSTables (200/200 detected: 30 at
+  Open, 170 on read, no wrong value returned), manifest, missing table, and
+  corruption found by compaction (sticky error returned to writers).
+
 ## Next
-- Phase 4: concurrency review and group commit, crash-test harness (SIGKILL),
-  corruption tests.
+- Phase 5: Redis-compatible server.
 
 ## Known issues
 - None known.

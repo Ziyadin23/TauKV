@@ -240,9 +240,11 @@ leftover `MANIFEST.tmp`).
 
 ## 10. Concurrency model
 
-* **Writers** are serialized by a write lock: WAL append, memtable insert,
-  memtable rotation. With `SyncAlways`, writers waiting for the lock are grouped
-  so one fsync covers several writes (group commit).
+* **Writers** queue up; the writer at the head of the queue (the leader)
+  combines the batches queued behind it (up to 1 MiB) into one WAL record,
+  appends it, fsyncs once if `SyncAlways`, applies it to the memtable,
+  publishes the new `lastSeq`, then wakes the others and hands leadership to
+  the next queued writer (group commit).
 * **Skip list**: single writer, many lock-free readers. Nodes are never removed or
   modified after insertion; links are `atomic.Pointer`s. Readers never lock.
 * **DB state** (`active memtable`, `frozen memtable`, `current version`) is
@@ -253,10 +255,35 @@ leftover `MANIFEST.tmp`).
   closed and deleted only when the last version containing it is released.
   Therefore **readers never block on compaction**, and compaction never deletes a
   file a reader is using.
-* **Background goroutines**: one flusher (frozen memtable → L0) and one compactor
-  (one compaction at a time). Manifest writes are serialized by a separate mutex.
+* **Background goroutines**: one flusher (frozen memtable → L0), one compactor
+  (one compaction at a time), and for `SyncBatch` a periodic WAL syncer.
 * A background error (e.g. disk full, corruption found during compaction) is
   sticky: later writes return it; reads continue to work.
+
+### Locks
+
+| lock | protects | held during I/O? |
+|------|----------|------------------|
+| `queueMu` | the queue of pending writes | no (never held while taking another lock) |
+| `writeMu` | WAL append, memtable insert, memtable rotation | yes — WAL write/fsync, creating a new WAL |
+| `manifestMu` | building and installing a new version | yes — manifest write |
+| `mu` (RWMutex) + `bgCond` | `mem`, `imm`, `current`, `nextFileNum`, `bgErr`, `closing` | no |
+| block cache mutex | LRU list and map | no |
+
+Lock order: `writeMu → mu` and `manifestMu → mu`. The flusher, compactor and
+syncer never take `writeMu`, so a writer may wait on `bgCond` (memtable full
+while the previous one is still flushing, or L0 full) while holding `writeMu`
+without deadlock.
+
+### Snapshot reads
+
+A read first loads `lastSeq` (atomic), then copies `mem`, `imm` and `current`
+(taking a version reference) under a read lock. Every entry with
+`seq <= lastSeq` was inserted before `lastSeq` was published, and at the moment
+the pointers are copied it lives in one of those three places (rotation and
+flush installs swap them atomically under `mu`). The read then runs without
+any lock and ignores entries with a higher sequence number, so `Get` and
+`Scan` see a consistent point-in-time view and a batch is visible all at once.
 
 ## 11. Corruption handling
 
@@ -282,7 +309,12 @@ SIGINT/SIGTERM (stop accepting, finish in-flight commands, close the DB).
   decoder, RESP parser).
 * Model tests: random operations against TauKV and a `map` model, with small
   memtable/file sizes to force many flushes and compactions.
-* Crash harness: a child process writes and reports acknowledged writes; the
-  parent kills it with SIGKILL at random moments and verifies after reopening.
+* Crash harness (`crash_test.go`): the test binary re-executes itself as a
+  child that applies a seeded, deterministic stream of operations and prints
+  `ack N` after each one returns. The parent SIGKILLs it after a random delay
+  (80% during writes, 20% possibly during recovery), replays the same stream
+  up to the last ack into a model, reopens the database and requires its
+  contents to equal the model — allowing only the single in-flight operation
+  to be present or absent. Sync mode rotates through always/batch/off.
 * Corruption tests: random byte flips in WAL and SSTable files must be detected.
 * Everything runs with `-race`; `go vet` and `staticcheck` in CI.
