@@ -85,7 +85,7 @@ Each entry: the decision, the alternatives considered, and why.
 ## D17. Group commit in every sync mode
 - **Decision:** all writes go through the leader/follower commit queue, whatever the fsync policy.
 - **Alternatives:** group commit only for `SyncAlways`, with a plain mutex otherwise.
-- **Why:** one code path is simpler. Under contention it also cuts WAL `write(2)` calls and lock handoffs for `SyncBatch` and `SyncOff`. A lone writer pays only a channel-free fast path: it finds an empty queue and becomes leader at once.
+- **Why:** one code path is simpler. Under contention it also cuts WAL `write(2)` calls and lock handoffs for `SyncBatch` and `SyncOff`. A lone writer finds the queue empty and becomes leader at once, without waiting.
 
 ## D18. Crash test re-executes the test binary
 - **Decision:** the child process is the `go test` binary itself, selected by an environment variable in `TestMain`. The operation stream is derived from a seed, so the parent can rebuild the model from the last acknowledged index alone.
