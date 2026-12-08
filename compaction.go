@@ -217,6 +217,9 @@ func (db *DB) runCompaction(c *compaction, v *version) error {
 			default:
 			}
 		}
+		if db.opts.testCompactionHook != nil {
+			db.opts.testCompactionHook()
+		}
 		ikey := m.Key()
 		ukey := base.UserKey(ikey)
 		if hasLast && bytes.Equal(ukey, lastUser) {

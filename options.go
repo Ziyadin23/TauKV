@@ -62,6 +62,10 @@ type Options struct {
 	// DisableCompaction stops background compactions (used by tests and
 	// benchmarks). Flushes still happen.
 	DisableCompaction bool
+
+	// testCompactionHook, if set, is called by the compactor for every
+	// entry it merges. Tests use it to hold a compaction in progress.
+	testCompactionHook func()
 }
 
 func (o *Options) withDefaults() Options {
