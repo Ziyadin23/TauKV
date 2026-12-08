@@ -57,6 +57,12 @@ type DB struct {
 	// compacted from level, for round-robin file selection.
 	compactPointer [numLevels][]byte
 
+	// Writers queue here; the writer at the head commits the whole queue
+	// as one group (see write.go).
+	queueMu  sync.Mutex
+	queue    []*pendingWrite
+	groupBuf []byte // reused by the group leader, guarded by writeMu
+
 	// manifestMu serialises version changes (flush and compaction installs).
 	manifestMu sync.Mutex
 
@@ -368,71 +374,6 @@ func (db *DB) setBgErr(err error) {
 	}
 	db.bgCond.Broadcast()
 	db.mu.Unlock()
-}
-
-// Put sets the value for key.
-func (db *DB) Put(key, value []byte) error {
-	var b Batch
-	b.Put(key, value)
-	return db.Write(&b)
-}
-
-// Delete removes key. Deleting a missing key is not an error.
-func (db *DB) Delete(key []byte) error {
-	var b Batch
-	b.Delete(key)
-	return db.Write(&b)
-}
-
-// Write applies all operations in b atomically: readers see all or none of
-// them, and after a crash either all or none of them are present.
-func (db *DB) Write(b *Batch) error {
-	if b.err != nil {
-		return b.err
-	}
-	if b.Len() == 0 {
-		return nil
-	}
-	if b.size() > MaxBatchSize {
-		return ErrBatchTooLarge
-	}
-	db.writeMu.Lock()
-	defer db.writeMu.Unlock()
-	if db.closed.Load() {
-		return ErrClosed
-	}
-	if err := db.makeRoomForWrite(); err != nil {
-		return err
-	}
-
-	seq := db.lastSeq.Load() + 1
-	if seq+uint64(b.count) > base.MaxSeq {
-		return errors.New("taukv: sequence numbers exhausted")
-	}
-	data := b.encode(seq)
-	w := db.wal.Load()
-	if err := w.Append(data); err != nil {
-		// The log may now end in a partial record; refuse further writes.
-		db.setBgErr(err)
-		return err
-	}
-	if db.opts.Sync == SyncAlways {
-		if err := w.Sync(); err != nil {
-			db.setBgErr(err)
-			return err
-		}
-	}
-	mem := db.mem // only replaced under writeMu, which we hold
-	if _, _, err := decodeBatch(data, func(seq uint64, kind base.Kind, key, value []byte) {
-		mem.Add(seq, kind, key, value)
-	}); err != nil {
-		return err
-	}
-	// Publishing lastSeq makes the whole batch visible at once.
-	db.lastSeq.Store(seq + uint64(b.count) - 1)
-	db.counters.userBytes.Add(int64(len(data) - batchHeaderLen))
-	db.counters.walBytes.Add(int64(len(data) + wal.HeaderLen))
-	return nil
 }
 
 // makeRoomForWrite rotates the memtable when it is full, stalling while the

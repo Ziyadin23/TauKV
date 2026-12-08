@@ -6,6 +6,7 @@ import "sync/atomic"
 type counters struct {
 	userBytes       atomic.Int64
 	walBytes        atomic.Int64
+	walSyncs        atomic.Int64
 	flushes         atomic.Int64
 	flushBytes      atomic.Int64
 	compactions     atomic.Int64
@@ -41,6 +42,8 @@ type Stats struct {
 	WALBytes        int64
 	FlushBytes      int64
 	CompactionBytes int64
+	// WALSyncs counts fsyncs of the WAL issued by writers (SyncAlways).
+	WALSyncs int64
 
 	// BlockReads counts data blocks read from disk.
 	BlockReads int64
@@ -78,6 +81,7 @@ func (db *DB) Stats() Stats {
 	s.WriteStalls = db.counters.writeStalls.Load()
 	s.UserBytes = db.counters.userBytes.Load()
 	s.WALBytes = db.counters.walBytes.Load()
+	s.WALSyncs = db.counters.walSyncs.Load()
 	s.FlushBytes = db.counters.flushBytes.Load()
 	s.CompactionBytes = db.counters.compactionBytes.Load()
 	s.BlockReads = db.tableStats.BlockReads.Load()
