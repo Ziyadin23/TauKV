@@ -71,3 +71,13 @@ Each entry: the decision, the alternatives considered, and why.
 - **Decision:** a memtable flush writes only the newest version of each key, tombstones included.
 - **Alternatives:** write every version, and leave pruning to compaction.
 - **Why:** older versions are needed only by readers whose snapshot predates the newer write. Those readers hold a reference to the memtable itself, not to the new table, so the older versions can be dropped. This shrinks L0 files when the workload overwrites keys.
+
+## D15. Trivial moves in compaction
+- **Decision:** when a compaction from L1+ picks a single file that overlaps nothing in the next level, the file moves down one level without being rewritten.
+- **Alternatives:** always merge and rewrite.
+- **Why:** sequential or append-mostly workloads produce many such files. Moving them costs one manifest write instead of rewriting megabytes, which cuts write amplification.
+
+## D16. Iterator API: `Next() bool`, values valid until the next call
+- **Decision:** `Scan` returns an `*Iterator` with `Next`, `Key`, `Value`, `Err` and `Close`. Key and value are valid until the next call to `Next`. Iterator errors (including `ErrClosed`) are reported by `Err`.
+- **Alternatives:** a callback API; returning `(it, err)`; copying every key and value.
+- **Why:** the same shape as `bufio.Scanner` and `sql.Rows`, so it is familiar. Not copying values keeps scans cheap. The iterator pins a version, so `Close` is required.

@@ -14,9 +14,16 @@
   manifest with atomic rewrite (moved forward from Phase 3, see D13);
   reference-counted versions; engine statistics.
 
+- Phase 3: k-way merging iterator (`container/heap`); `Scan(start, end)` over a
+  consistent snapshot (memtables + all levels); leveled compaction in a
+  background goroutine (L0 → L1 → … → L6) with shadowed-version and tombstone
+  dropping, trivial moves and an L0 write stall; model tests comparing the
+  engine against a map under random operations, flushes, compactions and
+  reopens.
+
 ## Next
-- Phase 3: leveled compaction, range iterator (`Scan`), model tests.
+- Phase 4: concurrency review and group commit, crash-test harness (SIGKILL),
+  corruption tests.
 
 ## Known issues
-- No compaction yet: L0 grows without bound and point reads slow down as it
-  grows (fixed in Phase 3).
+- None known.

@@ -234,6 +234,8 @@ leftover `MANIFEST.tmp`).
   when no deeper level contains the key's range; otherwise it is kept so it
   continues to hide older data.
 * Outputs are split at `TargetFileSize` (default 2 MiB).
+* A file from L1+ with no overlapping file in the next level is moved down
+  without being rewritten (trivial move).
 * Writes stall while L0 has ≥ `L0StopTrigger` (default 12) files.
 
 ## 10. Concurrency model
