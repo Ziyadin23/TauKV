@@ -126,6 +126,17 @@ func (db *DB) recover() error {
 		return err
 	}
 	if m == nil {
+		// Without a manifest every table would look obsolete and be deleted
+		// by removeObsoleteFiles, so refuse to open instead.
+		entries, err := os.ReadDir(db.dir)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if t, _ := parseFileName(e.Name()); t == fileTypeTable {
+				return base.Corruptf("%s is missing but the directory contains tables", manifest.FileName)
+			}
+		}
 		m = &manifest.Manifest{NextFileNum: 1}
 	}
 	db.nextFileNum = m.NextFileNum

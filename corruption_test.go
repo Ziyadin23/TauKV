@@ -241,3 +241,19 @@ func TestCompactionStopsOnCorruption(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestMissingManifest removes the manifest of a database with tables. Open
+// must refuse instead of treating the directory as fresh and deleting them.
+func TestMissingManifest(t *testing.T) {
+	dir, _ := buildTables(t)
+	before := tableFiles(t, dir)
+	if err := os.Remove(filepath.Join(dir, "MANIFEST")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dir, nil); !errors.Is(err, ErrCorruption) {
+		t.Fatalf("want ErrCorruption, got %v", err)
+	}
+	if after := tableFiles(t, dir); len(after) != len(before) {
+		t.Fatalf("tables were deleted: %d before, %d after", len(before), len(after))
+	}
+}
