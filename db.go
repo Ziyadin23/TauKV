@@ -32,6 +32,10 @@ import (
 type frozenMemtable struct {
 	mem    *memtable.Memtable
 	logNum uint64
+	// walClosed is closed once the WAL has been synced and closed in the
+	// background (see makeRoomForWrite); the flusher waits for it before it
+	// deletes the file.
+	walClosed <-chan struct{}
 }
 
 // DB is an open database.
@@ -437,13 +441,21 @@ func (db *DB) makeRoomForWrite() error {
 				db.setBgErr(err)
 				return err
 			}
+			// Closing syncs the old log, which can take tens of milliseconds
+			// for a full memtable's worth of dirty data; do it off the write
+			// path (D27).
 			old := db.wal.Swap(w)
-			if err := old.Close(); err != nil {
-				db.setBgErr(err)
-				return err
-			}
+			closed := make(chan struct{})
+			db.bg.Add(1)
+			go func() {
+				defer db.bg.Done()
+				defer close(closed)
+				if err := old.Close(); err != nil {
+					db.setBgErr(err)
+				}
+			}()
 			db.mu.Lock()
-			db.frozen = append(db.frozen, frozenMemtable{db.mem, db.memLogNum})
+			db.frozen = append(db.frozen, frozenMemtable{db.mem, db.memLogNum, closed})
 			db.mem, db.memLogNum = memtable.New(), num
 			db.bgCond.Broadcast() // wake the flusher
 			db.mu.Unlock()

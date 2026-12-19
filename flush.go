@@ -30,7 +30,7 @@ func (db *DB) flushLoop() {
 		if h := db.opts.testFlushHook; h != nil {
 			h()
 		}
-		if err := db.flush(oldest.mem, oldest.logNum); err != nil {
+		if err := db.flush(oldest.mem, oldest.logNum, oldest.walClosed); err != nil {
 			db.setBgErr(err)
 			return
 		}
@@ -39,7 +39,7 @@ func (db *DB) flushLoop() {
 
 // flush writes imm, the oldest frozen memtable, to a new L0 table, records it
 // in the manifest, removes it from the queue and deletes its WAL.
-func (db *DB) flush(imm *memtable.Memtable, immLog uint64) error {
+func (db *DB) flush(imm *memtable.Memtable, immLog uint64, walClosed <-chan struct{}) error {
 	f, err := db.writeLevel0Table(imm)
 	if err != nil {
 		return err
@@ -62,6 +62,7 @@ func (db *DB) flush(imm *memtable.Memtable, immLog uint64) error {
 		return err
 	}
 	db.counters.flushes.Add(1)
+	<-walClosed // an open file cannot be deleted on every platform
 	removeFile(logFileName(db.dir, immLog))
 	return nil
 }
