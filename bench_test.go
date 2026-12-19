@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -262,3 +264,65 @@ func TestWriteAmplification(t *testing.T) {
 }
 
 func mb(n int64) float64 { return float64(n) / 1e6 }
+
+// BenchmarkPutLatency records the latency of every random put and reports
+// percentiles and write stalls. Use a fixed operation count so runs compare,
+// e.g. -benchtime 600000x. The 8-writer variants divide the operations among
+// goroutines; each latency covers one Put call.
+func BenchmarkPutLatency(b *testing.B) {
+	for _, mode := range []SyncMode{SyncOff, SyncBatch} {
+		for _, writers := range []int{1, 8} {
+			name := fmt.Sprintf("sync=%s/writers=%d", mode, writers)
+			b.Run(name, func(b *testing.B) {
+				db := benchOpen(b, &Options{Sync: mode, SyncInterval: 100 * time.Millisecond})
+				samples := make([][]int64, writers)
+				var wg sync.WaitGroup
+				b.SetBytes(16 + benchValueSize)
+				b.ResetTimer()
+				for w := 0; w < writers; w++ {
+					n := b.N / writers
+					if w < b.N%writers {
+						n++
+					}
+					samples[w] = make([]int64, 0, n)
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						r := rand.New(rand.NewPCG(uint64(w)+11, 13))
+						value := benchValue(r)
+						var key []byte
+						for i := 0; i < n; i++ {
+							key = benchKey(key, r.Uint64N(1<<40))
+							t0 := time.Now()
+							if err := db.Put(key, value); err != nil {
+								b.Error(err)
+								return
+							}
+							samples[w] = append(samples[w], int64(time.Since(t0)))
+						}
+					}()
+				}
+				wg.Wait()
+				b.StopTimer()
+				var all []int64
+				for _, s := range samples {
+					all = append(all, s...)
+				}
+				if len(all) == 0 {
+					return
+				}
+				slices.Sort(all)
+				pct := func(p float64) float64 {
+					return float64(all[min(len(all)-1, int(p*float64(len(all))))]) / 1e3
+				}
+				b.ReportMetric(pct(0.50), "p50-us")
+				b.ReportMetric(pct(0.99), "p99-us")
+				b.ReportMetric(pct(0.999), "p99.9-us")
+				b.ReportMetric(float64(all[len(all)-1])/1e3, "max-us")
+				st := db.Stats()
+				b.ReportMetric(float64(st.WriteStalls), "stalls")
+				b.ReportMetric(float64(st.WriteStallTime)/1e6, "stall-ms")
+			})
+		}
+	}
+}

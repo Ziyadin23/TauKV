@@ -1,6 +1,9 @@
 package taukv
 
-import "sync/atomic"
+import (
+	"sync/atomic"
+	"time"
+)
 
 // counters are cumulative statistics updated by the engine.
 type counters struct {
@@ -12,6 +15,7 @@ type counters struct {
 	compactions     atomic.Int64
 	compactionBytes atomic.Int64
 	writeStalls     atomic.Int64
+	stallNanos      atomic.Int64
 }
 
 // LevelStats describes one LSM level.
@@ -34,6 +38,9 @@ type Stats struct {
 	Flushes     int64
 	Compactions int64
 	WriteStalls int64
+	// WriteStallTime is the total time writers spent waiting in
+	// makeRoomForWrite for a flush or compaction to catch up.
+	WriteStallTime time.Duration
 
 	// UserBytes is the size of keys and values written by the user.
 	UserBytes int64
@@ -79,6 +86,7 @@ func (db *DB) Stats() Stats {
 	s.Flushes = db.counters.flushes.Load()
 	s.Compactions = db.counters.compactions.Load()
 	s.WriteStalls = db.counters.writeStalls.Load()
+	s.WriteStallTime = time.Duration(db.counters.stallNanos.Load())
 	s.UserBytes = db.counters.userBytes.Load()
 	s.WALBytes = db.counters.walBytes.Load()
 	s.WALSyncs = db.counters.walSyncs.Load()

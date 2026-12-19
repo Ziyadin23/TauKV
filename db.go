@@ -421,7 +421,9 @@ func (db *DB) makeRoomForWrite() error {
 		case db.imm != nil,
 			!db.opts.DisableCompaction && len(db.current.levels[0]) >= db.opts.L0StopTrigger:
 			db.counters.writeStalls.Add(1)
+			t0 := time.Now()
 			db.bgCond.Wait()
+			db.counters.stallNanos.Add(int64(time.Since(t0)))
 		default:
 			db.mu.Unlock()
 			w, num, err := db.newLog()
