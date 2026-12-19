@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"reflect"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -145,4 +147,67 @@ func FuzzReadCommand(f *testing.F) {
 			}
 		}
 	})
+}
+
+// peakReader serves data, then records the heap size when the parser asks
+// for more: that is when everything it allocated for the command is live.
+type peakReader struct {
+	data   *strings.Reader
+	before uint64
+	peak   uint64
+}
+
+func (p *peakReader) Read(b []byte) (int, error) {
+	n, err := p.data.Read(b)
+	if err == io.EOF {
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		if m.HeapAlloc > p.before {
+			p.peak = m.HeapAlloc - p.before
+		}
+	}
+	return n, err
+}
+
+func TestDeclaredSizesDoNotAllocate(t *testing.T) {
+	cases := map[string]string{
+		"bulk":            "*1\r\n$536870911\r\nabc",
+		"array":           "*1048576\r\n",
+		"array with args": "*1048576\r\n$1\r\na\r\n$1\r\nb\r\n",
+	}
+	for name, in := range cases {
+		t.Run(name, func(t *testing.T) {
+			runtime.GC()
+			var m runtime.MemStats
+			runtime.ReadMemStats(&m)
+			src := &peakReader{data: strings.NewReader(in), before: m.HeapAlloc}
+			_, err := NewReader(src).ReadCommand()
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("err = %v, want io.ErrUnexpectedEOF", err)
+			}
+			if src.peak > 16<<20 {
+				t.Fatalf("heap grew by %d MiB before the data arrived", src.peak>>20)
+			}
+		})
+	}
+}
+
+func TestLargeBulkReadInChunks(t *testing.T) {
+	payload := strings.Repeat("x", 3<<20+17)
+	in := "*2\r\n$3\r\nSET\r\n$" + strconv.Itoa(len(payload)) + "\r\n" + payload + "\r\n"
+	got, err := readAll(t, in)
+	if err != nil || len(got) != 1 || got[0][1] != payload {
+		t.Fatalf("large bulk not read intact: err=%v", err)
+	}
+}
+
+func TestCommandSizeCap(t *testing.T) {
+	// Two arguments that each fit MaxBulkLen but together exceed
+	// MaxCommandBytes; the second is rejected from its header alone.
+	in := "*2\r\n$1\r\na\r\n$" + strconv.Itoa(MaxCommandBytes) + "\r\n"
+	_, err := readAll(t, in)
+	var pe *ProtocolError
+	if !errors.As(err, &pe) {
+		t.Fatalf("err = %v, want protocol error", err)
+	}
 }

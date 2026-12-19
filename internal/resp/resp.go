@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 )
 
@@ -19,6 +20,18 @@ const (
 	MaxArgs      = 1 << 20   // arguments per command
 	MaxBulkLen   = 512 << 20 // bytes per argument
 	MaxInlineLen = 64 << 10  // bytes per inline command line
+
+	// MaxCommandBytes limits the combined size of all arguments of one
+	// command. It equals MaxBulkLen: no single argument may exceed it, and
+	// the server's own value limit is far lower.
+	MaxCommandBytes = MaxBulkLen
+)
+
+// Sizes used when reading arguments whose declared length may be a lie.
+const (
+	maxArgsPrealloc = 1024     // argument slots allocated before any arrive
+	smallBulkLen    = 64 << 10 // bulks up to this size are read in one piece
+	bulkChunk       = 1 << 20  // larger bulks grow by at most this much per read
 )
 
 // ProtocolError reports malformed input. The connection should be closed
@@ -102,20 +115,26 @@ func (r *Reader) ReadCommand() ([][]byte, error) {
 		if n <= 0 {
 			continue // "*0" and "*-1" carry no command
 		}
-		args := make([][]byte, n)
-		for i := range args {
-			if args[i], err = r.readBulk(); err != nil {
+		// The declared count is untrusted: grow args as arguments arrive.
+		args := make([][]byte, 0, min(n, maxArgsPrealloc))
+		budget := int64(MaxCommandBytes)
+		for i := int64(0); i < n; i++ {
+			arg, err := r.readBulk(budget)
+			if err != nil {
 				if errors.Is(err, io.EOF) {
 					err = io.ErrUnexpectedEOF // the command was cut short
 				}
 				return nil, err
 			}
+			budget -= int64(len(arg))
+			args = append(args, arg)
 		}
 		return args, nil
 	}
 }
 
-func (r *Reader) readBulk() ([]byte, error) {
+// readBulk reads one bulk string of at most budget bytes.
+func (r *Reader) readBulk(budget int64) ([]byte, error) {
 	line, err := r.readLine(32)
 	if err != nil {
 		return nil, err
@@ -127,8 +146,11 @@ func (r *Reader) readBulk() ([]byte, error) {
 	if !ok || n < 0 || n > MaxBulkLen {
 		return nil, protoErr("invalid bulk length")
 	}
-	buf := make([]byte, n+2)
-	if _, err := io.ReadFull(r.br, buf); err != nil {
+	if n > budget {
+		return nil, protoErr("command too large")
+	}
+	buf, err := r.readFull(int(n) + 2)
+	if err != nil {
 		if errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF
 		}
@@ -138,6 +160,29 @@ func (r *Reader) readBulk() ([]byte, error) {
 		return nil, protoErr("bulk string not terminated by CRLF")
 	}
 	return buf[:n:n], nil
+}
+
+// readFull reads exactly n bytes. For large n it grows the buffer as data
+// arrives, so a client that declares a huge size and sends nothing cannot
+// make the server allocate it.
+func (r *Reader) readFull(n int) ([]byte, error) {
+	if n <= smallBulkLen {
+		buf := make([]byte, n)
+		_, err := io.ReadFull(r.br, buf)
+		return buf, err
+	}
+	buf := make([]byte, 0, smallBulkLen)
+	for len(buf) < n {
+		step := min(n-len(buf), bulkChunk)
+		buf = slices.Grow(buf, step)
+		old := len(buf)
+		got, err := io.ReadFull(r.br, buf[old:old+step])
+		buf = buf[:old+got]
+		if err != nil {
+			return nil, err
+		}
+	}
+	return buf, nil
 }
 
 // readInline parses a space-separated command line. Double-quoted arguments
