@@ -187,22 +187,33 @@ func (db *DB) recover() error {
 		}
 	}
 
+	// The recovered table is not part of db.current until logAndApply
+	// succeeds, so Open's cleanup cannot close it; do it here on failure.
 	var edit versionEdit
+	var recovered *fileMeta
 	if !mem.Empty() {
 		f, err := db.writeLevel0Table(mem)
 		if err != nil {
 			return err
 		}
+		recovered = f
 		edit.addFile(0, f)
+	}
+	closeRecovered := func() {
+		if recovered != nil {
+			recovered.reader.Close()
+		}
 	}
 	w, num, err := db.newLog()
 	if err != nil {
+		closeRecovered()
 		return err
 	}
 	db.wal.Store(w)
 	db.mem, db.memLogNum = memtable.New(), num
 	edit.logNumber = num
 	if err := db.logAndApply(&edit, nil); err != nil {
+		closeRecovered()
 		return err
 	}
 	return db.removeObsoleteFiles()
