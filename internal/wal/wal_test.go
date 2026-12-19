@@ -198,3 +198,76 @@ func FuzzDecode(f *testing.F) {
 		}
 	})
 }
+
+func TestDirectorySyncedOnFirstSync(t *testing.T) {
+	var dirs []string
+	old := syncDir
+	syncDir = func(dir string) error { dirs = append(dirs, dir); return nil }
+	defer func() { syncDir = old }()
+
+	dir := t.TempDir()
+	w, err := Create(filepath.Join(dir, "000001.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dirs) != 0 {
+		t.Fatalf("Create synced the directory: %v", dirs)
+	}
+	if err := w.Append([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if len(dirs) != 0 {
+		t.Fatalf("Append synced the directory: %v", dirs)
+	}
+	for i := 0; i < 3; i++ {
+		if err := w.Sync(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(dirs) != 1 || dirs[0] != dir {
+		t.Fatalf("directory syncs after Sync: %v, want exactly one of %s", dirs, dir)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(dirs) != 1 {
+		t.Fatalf("Close synced the directory again: %v", dirs)
+	}
+
+	// A log that is never synced still gets its entry synced on Close.
+	dirs = nil
+	w, err = Create(filepath.Join(dir, "000002.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(dirs) != 1 {
+		t.Fatalf("directory syncs after Close: %v", dirs)
+	}
+}
+
+func TestFailedDirectorySyncIsRetried(t *testing.T) {
+	calls := 0
+	old := syncDir
+	syncDir = func(string) error {
+		calls++
+		if calls == 1 {
+			return os.ErrDeadlineExceeded
+		}
+		return nil
+	}
+	defer func() { syncDir = old }()
+	w, err := Create(filepath.Join(t.TempDir(), "000001.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Sync(); err == nil {
+		t.Fatal("expected the directory sync error")
+	}
+	if err := w.Sync(); err != nil || calls != 2 {
+		t.Fatalf("second Sync: err=%v calls=%d", err, calls)
+	}
+	w.Close()
+}

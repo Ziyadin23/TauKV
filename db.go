@@ -309,15 +309,12 @@ func (db *DB) newFileNum() uint64 {
 	return n
 }
 
-// newLog creates a new WAL file and returns it with its number.
+// newLog creates a new WAL file and returns it with its number. The
+// directory entry becomes durable with the log's first Sync (D28).
 func (db *DB) newLog() (*wal.Writer, uint64, error) {
 	num := db.newFileNum()
 	w, err := wal.Create(logFileName(db.dir, num))
 	if err != nil {
-		return nil, 0, err
-	}
-	if err := fsutil.SyncDir(db.dir); err != nil {
-		w.Close()
 		return nil, 0, err
 	}
 	return w, num, nil

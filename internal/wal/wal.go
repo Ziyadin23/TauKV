@@ -13,10 +13,15 @@ import (
 	"encoding/binary"
 	"hash/crc32"
 	"os"
+	"path/filepath"
 	"sync"
 
 	"github.com/Ziyadin23/TauKV/internal/base"
+	"github.com/Ziyadin23/TauKV/internal/fsutil"
 )
+
+// syncDir is replaced by tests.
+var syncDir = fsutil.SyncDir
 
 // HeaderLen is the size of a record header in bytes.
 const HeaderLen = 12
@@ -47,9 +52,14 @@ type Writer struct {
 
 	mu     sync.RWMutex // held for reading by Sync, for writing by Close
 	closed bool
+
+	dirMu     sync.Mutex
+	dirSynced bool // the directory entry of the file is durable
 }
 
-// Create creates a new, empty log file. It fails if the file exists.
+// Create creates a new, empty log file. It fails if the file exists. The
+// directory is not synced: the first Sync (or Close) does it, so the entry is
+// durable before anything written to the file is reported durable.
 func Create(path string) (*Writer, error) {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
@@ -74,12 +84,30 @@ func (w *Writer) Append(payload []byte) error {
 	return err
 }
 
-// Sync flushes the file to stable storage. It is a no-op on a closed writer.
+// syncEntry makes the directory entry of the file durable, once.
+func (w *Writer) syncEntry() error {
+	w.dirMu.Lock()
+	defer w.dirMu.Unlock()
+	if w.dirSynced {
+		return nil
+	}
+	if err := syncDir(filepath.Dir(w.f.Name())); err != nil {
+		return err
+	}
+	w.dirSynced = true
+	return nil
+}
+
+// Sync flushes the file, and on the first call its directory entry, to stable
+// storage. It is a no-op on a closed writer.
 func (w *Writer) Sync() error {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	if w.closed {
 		return nil
+	}
+	if err := w.syncEntry(); err != nil {
+		return err
 	}
 	return w.f.Sync()
 }
@@ -95,7 +123,10 @@ func (w *Writer) Close() error {
 		return nil
 	}
 	w.closed = true
-	err := w.f.Sync()
+	err := w.syncEntry()
+	if err == nil {
+		err = w.f.Sync()
+	}
 	if cerr := w.f.Close(); err == nil {
 		err = cerr
 	}
