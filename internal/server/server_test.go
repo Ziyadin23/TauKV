@@ -399,3 +399,76 @@ func TestPipelinedSetRuns(t *testing.T) {
 		t.Errorf("command count wrong in INFO")
 	}
 }
+
+// flakyListener fails the first n Accept calls with a non-timeout error,
+// then delegates to the real listener.
+type flakyListener struct {
+	net.Listener
+	mu    sync.Mutex
+	fails int
+	calls int
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	l.calls++
+	if l.fails > 0 {
+		l.fails--
+		l.mu.Unlock()
+		return nil, errors.New("accept: too many open files")
+	}
+	l.mu.Unlock()
+	return l.Listener.Accept()
+}
+
+func TestServeSurvivesAcceptErrors(t *testing.T) {
+	db, err := taukv.Open(t.TempDir(), &taukv.Options{Sync: taukv.SyncOff})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln := &flakyListener{Listener: inner, fails: 3}
+	srv := New(db, Config{})
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	defer srv.Shutdown(context.Background())
+
+	c := dial(t, inner.Addr().String())
+	if got := c.do("PING"); got != "PONG" {
+		t.Fatalf("PING = %s", got)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("Serve returned after transient accept errors: %v", err)
+	default:
+	}
+}
+
+func TestServeReturnsErrorWhenListenerClosed(t *testing.T) {
+	db, err := taukv.Open(t.TempDir(), &taukv.Options{Sync: taukv.SyncOff})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New(db, Config{})
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	time.Sleep(50 * time.Millisecond)
+	ln.Close()
+	select {
+	case err := <-done:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Serve = %v, want net.ErrClosed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return after the listener was closed")
+	}
+}
