@@ -30,6 +30,9 @@ type Stats struct {
 	MemtableBytes int64
 	// FlushPending reports whether a frozen memtable is waiting to be flushed.
 	FlushPending bool
+	// FrozenMemtables is the number of frozen memtables waiting to be
+	// flushed.
+	FrozenMemtables int
 	// Levels describes each LSM level, L0 first.
 	Levels [numLevels]LevelStats
 	// LastSeq is the newest sequence number.
@@ -76,7 +79,8 @@ func (db *DB) Stats() Stats {
 	var s Stats
 	db.mu.RLock()
 	s.MemtableBytes = db.mem.ApproximateSize()
-	s.FlushPending = db.imm != nil
+	s.FrozenMemtables = len(db.frozen)
+	s.FlushPending = len(db.frozen) > 0
 	for level, files := range db.current.levels {
 		s.Levels[level].Files = len(files)
 		s.Levels[level].Bytes = int64(db.current.levelBytes(level))

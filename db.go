@@ -27,6 +27,13 @@ import (
 	"github.com/Ziyadin23/TauKV/internal/wal"
 )
 
+// frozenMemtable is a full memtable waiting to be flushed, with the WAL that
+// holds its writes.
+type frozenMemtable struct {
+	mem    *memtable.Memtable
+	logNum uint64
+}
+
 // DB is an open database.
 type DB struct {
 	dir  string
@@ -46,8 +53,7 @@ type DB struct {
 	bgCond      *sync.Cond
 	mem         *memtable.Memtable // active memtable
 	memLogNum   uint64             // WAL of the active memtable
-	imm         *memtable.Memtable // frozen memtable being flushed, or nil
-	immLogNum   uint64             // WAL of the frozen memtable
+	frozen      []frozenMemtable   // memtables waiting to be flushed, oldest first
 	current     *version
 	logNumber   uint64 // oldest WAL still needed, as recorded in the manifest
 	nextFileNum uint64
@@ -405,7 +411,7 @@ func (db *DB) setBgErr(err error) {
 }
 
 // makeRoomForWrite rotates the memtable when it is full, stalling while the
-// previous memtable is still being flushed or L0 has too many files.
+// frozen queue is full or L0 has too many files.
 // Requires writeMu.
 func (db *DB) makeRoomForWrite() error {
 	db.mu.Lock()
@@ -418,7 +424,7 @@ func (db *DB) makeRoomForWrite() error {
 		case db.mem.ApproximateSize() < db.opts.MemtableSize:
 			db.mu.Unlock()
 			return nil
-		case db.imm != nil,
+		case len(db.frozen) >= db.opts.MaxFrozenMemtables,
 			!db.opts.DisableCompaction && len(db.current.levels[0]) >= db.opts.L0StopTrigger:
 			db.counters.writeStalls.Add(1)
 			t0 := time.Now()
@@ -437,7 +443,7 @@ func (db *DB) makeRoomForWrite() error {
 				return err
 			}
 			db.mu.Lock()
-			db.imm, db.immLogNum = db.mem, db.memLogNum
+			db.frozen = append(db.frozen, frozenMemtable{db.mem, db.memLogNum})
 			db.mem, db.memLogNum = memtable.New(), num
 			db.bgCond.Broadcast() // wake the flusher
 			db.mu.Unlock()
@@ -458,19 +464,19 @@ func (db *DB) Get(key []byte) ([]byte, error) {
 	// Load the snapshot after capturing the state, while still holding the
 	// lock: rotations and installs of flushes and compactions need it
 	// exclusively, so nothing can drop a version at or below seq from the
-	// captured mem, imm and version in between. Loading seq first would let
+	// captured memtables and version in between. Loading seq first would let
 	// a flush or compaction discard shadowed versions the snapshot needs
 	// (D14). See docs/PLAN.md.
 	db.mu.RLock()
-	mem, imm, v := db.mem, db.imm, db.current
+	mem, frozen, v := db.mem, db.frozen, db.current
 	seq := db.lastSeq.Load()
 	v.ref()
 	db.mu.RUnlock()
 	defer v.unref()
 
 	value, kind, found := mem.Get(key, seq)
-	if !found && imm != nil {
-		value, kind, found = imm.Get(key, seq)
+	for i := len(frozen) - 1; i >= 0 && !found; i-- {
+		value, kind, found = frozen[i].mem.Get(key, seq)
 	}
 	if !found {
 		var err error

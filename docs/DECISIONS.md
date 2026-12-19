@@ -38,6 +38,7 @@ Each entry: the decision, the alternatives considered, and why.
 - **Why:** simpler and easier to verify. Blocks are about 4 KiB, so a linear search costs little next to the disk read. Prefix compression would mostly save space, which is not a goal here.
 
 ## D8. A single frozen memtable
+- **Superseded by D26.**
 - **Decision:** at most one frozen memtable waits for flush; writers stall if the active memtable fills before that flush finishes.
 - **Alternatives:** a queue of frozen memtables.
 - **Why:** matches the read path in the spec (active → frozen → SSTables) and bounds memory. Flushing a 4 MiB memtable is fast, so stalls are rare.
@@ -127,3 +128,7 @@ Each entry: the decision, the alternatives considered, and why.
 - **Alternatives:** flush when the read buffer is empty (the original rule).
 - **Why:** a buffer holding only a blank line or part of a command is not empty, but reading on blocks on the network while earlier replies sit unsent; a client waiting for them hangs. The check walks the buffered lengths without copying, so it costs little per command.
 
+## D26. A bounded queue of frozen memtables
+- **Decision:** full memtables wait in an ordered queue (oldest first), each with its WAL number, up to `Options.MaxFrozenMemtables` (default 2). Writers stall only when the queue is full. The flusher always flushes the oldest memtable; after a flush the manifest's log number is the WAL of the oldest memtable still unflushed, that is the next frozen one, or the active one if the queue is empty, and only the flushed memtable's WAL is deleted. `Get` and `Scan` read the active memtable, then the frozen ones from newest to oldest, then L0 newest first, with the state captured under `db.mu` as in D24.
+- **Alternatives:** keep one frozen memtable (D8); make the memtable larger.
+- **Why:** with one slot, a burst that fills the active memtable while a flush runs stalls writers for the rest of the flush, which showed up as tens of milliseconds in the put tail latency. A short queue absorbs the burst at the price of memory: at most (`MaxFrozenMemtables` + 1) × `MemtableSize`. Recovery needs no change: it replays every WAL numbered at least the log number, in order, and the rule above never lets that number pass a WAL whose memtable is unflushed.

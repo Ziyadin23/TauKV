@@ -34,7 +34,7 @@ func waitForCompactions(t testing.TB, db *DB) {
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		db.mu.Lock()
-		idle := db.imm == nil && !db.needsCompaction()
+		idle := len(db.frozen) == 0 && !db.needsCompaction()
 		bgErr := db.bgErr
 		db.mu.Unlock()
 		if bgErr != nil {

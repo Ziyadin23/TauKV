@@ -44,7 +44,7 @@ func (db *DB) Scan(start, end []byte) *Iterator {
 	}
 	// seq is loaded after the state, under the lock; see Get.
 	db.mu.RLock()
-	mem, imm, v := db.mem, db.imm, db.current
+	mem, frozen, v := db.mem, db.frozen, db.current
 	seq := db.lastSeq.Load()
 	v.ref()
 	db.mu.RUnlock()
@@ -54,8 +54,8 @@ func (db *DB) Scan(start, end []byte) *Iterator {
 		lastIncl = end
 	}
 	iters := []iterator.Iterator{mem.NewIterator()}
-	if imm != nil {
-		iters = append(iters, imm.NewIterator())
+	for i := len(frozen) - 1; i >= 0; i-- {
+		iters = append(iters, frozen[i].mem.NewIterator())
 	}
 	for i := len(v.levels[0]) - 1; i >= 0; i-- {
 		if f := v.levels[0][i]; f.overlaps(start, lastIncl) {

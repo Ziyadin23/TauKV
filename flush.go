@@ -9,42 +9,55 @@ import (
 	"github.com/Ziyadin23/TauKV/internal/sstable"
 )
 
-// flushLoop writes frozen memtables to L0 SSTables. On Close it finishes a
-// pending flush before returning.
+// flushLoop writes frozen memtables to L0 SSTables, oldest first. On Close it
+// flushes every frozen memtable before returning.
 func (db *DB) flushLoop() {
 	defer db.bg.Done()
 	for {
 		db.mu.Lock()
-		for db.imm == nil && !db.closing && db.bgErr == nil {
+		for len(db.frozen) == 0 && !db.closing && db.bgErr == nil {
 			db.bgCond.Wait()
 		}
-		imm, immLog := db.imm, db.immLogNum
+		var oldest frozenMemtable
+		if len(db.frozen) > 0 {
+			oldest = db.frozen[0]
+		}
 		failed := db.bgErr != nil
 		db.mu.Unlock()
-		if imm == nil || failed {
+		if oldest.mem == nil || failed {
 			return
 		}
-		if err := db.flush(imm, immLog); err != nil {
+		if h := db.opts.testFlushHook; h != nil {
+			h()
+		}
+		if err := db.flush(oldest.mem, oldest.logNum); err != nil {
 			db.setBgErr(err)
 			return
 		}
 	}
 }
 
-// flush writes imm to a new L0 table, records it in the manifest, clears the
-// frozen memtable and deletes its WAL.
+// flush writes imm, the oldest frozen memtable, to a new L0 table, records it
+// in the manifest, removes it from the queue and deletes its WAL.
 func (db *DB) flush(imm *memtable.Memtable, immLog uint64) error {
 	f, err := db.writeLevel0Table(imm)
 	if err != nil {
 		return err
 	}
+	// The oldest WAL still needed belongs to the next oldest memtable that is
+	// not flushed: the second frozen one, or else the active one. Only this
+	// goroutine removes frozen memtables and rotations append to the queue's
+	// tail, so a rotation after this read cannot make the value too new.
 	db.mu.RLock()
-	logNum := db.memLogNum // the WAL of the active memtable is now the oldest needed
+	logNum := db.memLogNum
+	if len(db.frozen) > 1 {
+		logNum = db.frozen[1].logNum
+	}
 	db.mu.RUnlock()
 	var edit versionEdit
 	edit.addFile(0, f)
 	edit.logNumber = logNum
-	if err := db.logAndApply(&edit, func() { db.imm = nil }); err != nil {
+	if err := db.logAndApply(&edit, func() { db.frozen = db.frozen[1:] }); err != nil {
 		f.reader.Close()
 		return err
 	}

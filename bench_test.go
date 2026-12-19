@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -274,7 +275,11 @@ func BenchmarkPutLatency(b *testing.B) {
 		for _, writers := range []int{1, 8} {
 			name := fmt.Sprintf("sync=%s/writers=%d", mode, writers)
 			b.Run(name, func(b *testing.B) {
-				db := benchOpen(b, &Options{Sync: mode, SyncInterval: 100 * time.Millisecond})
+				opts := &Options{Sync: mode, SyncInterval: 100 * time.Millisecond}
+				if v := os.Getenv("TAUKV_BENCH_FROZEN"); v != "" {
+					opts.MaxFrozenMemtables, _ = strconv.Atoi(v)
+				}
+				db := benchOpen(b, opts)
 				samples := make([][]int64, writers)
 				var wg sync.WaitGroup
 				b.SetBytes(16 + benchValueSize)

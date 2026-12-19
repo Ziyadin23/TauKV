@@ -97,7 +97,9 @@ func (op crashOp) apply(m model) {
 func crashChild(dir string) {
 	seed, _ := strconv.ParseUint(os.Getenv(envCrashSeed), 10, 64)
 	mode, _ := strconv.Atoi(os.Getenv(envCrashSync))
-	db, err := Open(dir, crashOptions(SyncMode(mode)))
+	opts := crashOptions(SyncMode(mode))
+	opts.MaxFrozenMemtables = 1 + int(seed%4) // several frozen memtables are common
+	db, err := Open(dir, opts)
 	if err != nil {
 		fmt.Printf("error open: %v\n", err)
 		os.Exit(2)

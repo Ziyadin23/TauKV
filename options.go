@@ -47,6 +47,11 @@ type Options struct {
 	// BlockCacheSize is the capacity of the LRU block cache in bytes.
 	// Default 8 MiB. A negative value disables the cache.
 	BlockCacheSize int64
+	// MaxFrozenMemtables is the number of full memtables that may wait for
+	// a flush while writes continue into a new active memtable; writers stall
+	// when the queue is full. Memory use is bounded by
+	// (MaxFrozenMemtables+1) × MemtableSize. Default 2.
+	MaxFrozenMemtables int
 	// L0CompactionTrigger is the number of L0 files that triggers a
 	// compaction into L1. Default 4.
 	L0CompactionTrigger int
@@ -66,6 +71,9 @@ type Options struct {
 	// testCompactionHook, if set, is called by the compactor for every
 	// entry it merges. Tests use it to hold a compaction in progress.
 	testCompactionHook func()
+	// testFlushHook, if set, is called by the flusher before it writes a
+	// frozen memtable. Tests use it to hold flushes back.
+	testFlushHook func()
 	// testBeforeReadState, if set, is called by Get and Scan just before they
 	// capture the state they read from. Tests use it to change the database
 	// at the worst possible moment.
@@ -96,6 +104,9 @@ func (o *Options) withDefaults() Options {
 	}
 	if r.BlockCacheSize == 0 {
 		r.BlockCacheSize = 8 << 20
+	}
+	if r.MaxFrozenMemtables <= 0 {
+		r.MaxFrozenMemtables = 2
 	}
 	if r.L0CompactionTrigger <= 0 {
 		r.L0CompactionTrigger = 4
