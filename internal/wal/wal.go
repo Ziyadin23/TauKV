@@ -55,7 +55,15 @@ type Writer struct {
 
 	dirMu     sync.Mutex
 	dirSynced bool // the directory entry of the file is durable
+	pred      func() error
 }
+
+// SetPredecessor registers wait, which must block until every older log is
+// durable (or failed) and return its error. The first Sync or Close of w calls
+// it before making anything in w durable, so a log's data never becomes
+// durable ahead of an older log's. A failure is returned by every Sync until
+// wait succeeds. Call it before w is shared.
+func (w *Writer) SetPredecessor(wait func() error) { w.pred = wait }
 
 // Create creates a new, empty log file. It fails if the file exists. The
 // directory is not synced: the first Sync (or Close) does it, so the entry is
@@ -84,10 +92,17 @@ func (w *Writer) Append(payload []byte) error {
 	return err
 }
 
-// syncEntry makes the directory entry of the file durable, once.
+// syncEntry waits for the predecessor log, then makes the directory entry of
+// the file durable, once.
 func (w *Writer) syncEntry() error {
 	w.dirMu.Lock()
 	defer w.dirMu.Unlock()
+	if w.pred != nil {
+		if err := w.pred(); err != nil {
+			return err
+		}
+		w.pred = nil
+	}
 	if w.dirSynced {
 		return nil
 	}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Ziyadin23/TauKV/internal/base"
 )
@@ -270,4 +271,46 @@ func TestFailedDirectorySyncIsRetried(t *testing.T) {
 		t.Fatalf("second Sync: err=%v calls=%d", err, calls)
 	}
 	w.Close()
+}
+
+func TestSyncWaitsForPredecessor(t *testing.T) {
+	w, err := Create(filepath.Join(t.TempDir(), "000002.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	release := make(chan struct{})
+	w.SetPredecessor(func() error { <-release; return nil })
+	if err := w.Append([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- w.Sync() }()
+	select {
+	case err := <-done:
+		t.Fatalf("Sync returned before the predecessor finished: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Sync(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSyncReportsPredecessorFailure(t *testing.T) {
+	w, err := Create(filepath.Join(t.TempDir(), "000002.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	boom := errors.New("predecessor failed")
+	w.SetPredecessor(func() error { return boom })
+	for i := 0; i < 2; i++ { // the failure is sticky
+		if err := w.Sync(); !errors.Is(err, boom) {
+			t.Fatalf("Sync %d: got %v, want %v", i, err, boom)
+		}
+	}
 }

@@ -38,6 +38,17 @@ type frozenMemtable struct {
 	walClosed <-chan struct{}
 }
 
+// walClose tracks the background sync and close of a rotated-out WAL.
+type walClose struct {
+	done chan struct{}
+	err  error // valid once done is closed
+}
+
+func (c *walClose) wait() error {
+	<-c.done
+	return c.err
+}
+
 // DB is an open database.
 type DB struct {
 	dir  string
@@ -49,6 +60,9 @@ type DB struct {
 	// atomic pointer lets the background syncer read it without the lock.
 	writeMu sync.Mutex
 	wal     atomic.Pointer[wal.Writer]
+	// lastClose is the background close of the most recently rotated-out
+	// WAL; guarded by writeMu.
+	lastClose *walClose
 
 	// mu guards the fields below. It is held only to read or swap pointers,
 	// never during I/O. bgCond (on mu) is broadcast whenever a flush or
@@ -441,13 +455,23 @@ func (db *DB) makeRoomForWrite() error {
 			// Closing syncs the old log, which can take tens of milliseconds
 			// for a full memtable's worth of dirty data; do it off the write
 			// path (D27).
+			//
+			// The new log must not become durable before the old one: its
+			// first sync waits for the old log's close and reports its error.
+			prev := db.lastClose
+			if prev != nil {
+				w.SetPredecessor(prev.wait)
+			}
+			cur := &walClose{done: make(chan struct{})}
+			db.lastClose = cur
+			closed := cur.done
 			old := db.wal.Swap(w)
-			closed := make(chan struct{})
 			db.bg.Add(1)
 			go func() {
 				defer db.bg.Done()
-				defer close(closed)
+				defer close(cur.done)
 				if err := old.Close(); err != nil {
+					cur.err = err
 					db.setBgErr(err)
 				}
 			}()
