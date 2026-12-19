@@ -9,6 +9,7 @@ import (
 
 	"github.com/Ziyadin23/TauKV/internal/base"
 	"github.com/Ziyadin23/TauKV/internal/bloom"
+	"github.com/Ziyadin23/TauKV/internal/fsutil"
 )
 
 // WriterOptions configures table construction.
@@ -19,6 +20,10 @@ type WriterOptions struct {
 	BloomBitsPerKey int
 }
 
+// writebackChunk is how many bytes are written between requests to start
+// writeback.
+const writebackChunk = 1 << 20
+
 // Writer builds an SSTable. Keys must be added in strictly increasing
 // internal key order.
 type Writer struct {
@@ -28,6 +33,7 @@ type Writer struct {
 	opts WriterOptions
 
 	offset   uint64
+	started  uint64 // bytes before this offset have been handed to the kernel for writeback
 	block    []byte
 	lastKey  []byte
 	index    []byte
@@ -95,6 +101,14 @@ func (w *Writer) writeBlock(contents []byte) handle {
 		w.err = err
 	}
 	w.offset += uint64(len(contents)) + blockTrailerLen
+	if w.offset-w.started >= writebackChunk && w.err == nil {
+		// Spread the writeback over the life of the table instead of
+		// leaving it all to the final fsync (D29).
+		if w.err = w.bw.Flush(); w.err == nil {
+			fsutil.StartWriteback(w.f, int64(w.started), int64(w.offset-w.started))
+			w.started = w.offset
+		}
+	}
 	return h
 }
 
