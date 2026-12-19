@@ -426,3 +426,55 @@ func TestCompactionManifestFailureKeepsOutputs(t *testing.T) {
 		}
 	}
 }
+
+// TestSequentialWritesMoveWithoutRewrite checks that L0 files that overlap
+// neither each other nor L1 change level without being rewritten.
+func TestSequentialWritesMoveWithoutRewrite(t *testing.T) {
+	db := openTest(t, t.TempDir(), compactOpts())
+	const n = 6000
+	for i := 0; i < n; i++ {
+		if err := db.Put([]byte(fmt.Sprintf("key-%06d", i)), bytes.Repeat([]byte("v"), 50)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitForCompactions(t, db)
+	checkLevels(t, db)
+	st := db.Stats()
+	if st.Compactions == 0 {
+		t.Fatal("expected compactions")
+	}
+	if st.CompactionBytes != 0 {
+		t.Fatalf("sequential writes rewrote %d bytes in compaction, want 0", st.CompactionBytes)
+	}
+	if st.Levels[0].Files >= db.opts.L0CompactionTrigger {
+		t.Fatalf("L0 still holds %d files", st.Levels[0].Files)
+	}
+	for i := 0; i < n; i += 97 {
+		if _, err := db.Get([]byte(fmt.Sprintf("key-%06d", i))); err != nil {
+			t.Fatalf("key %d: %v", i, err)
+		}
+	}
+}
+
+// TestOverlappingL0IsMerged checks that L0 files overlapping each other are
+// merged, not moved down, so newer versions keep shadowing older ones.
+func TestOverlappingL0IsMerged(t *testing.T) {
+	db := openTest(t, t.TempDir(), compactOpts())
+	m := model{}
+	for round := 0; round < 40; round++ {
+		for i := 0; i < 300; i++ {
+			k := fmt.Sprintf("key-%05d", i)
+			v := fmt.Sprintf("r%d-%d", round, i)
+			if err := db.Put([]byte(k), []byte(v)); err != nil {
+				t.Fatal(err)
+			}
+			m[k] = v
+		}
+	}
+	waitForCompactions(t, db)
+	checkLevels(t, db)
+	checkModel(t, db, m, 300)
+	if db.Stats().CompactionBytes == 0 {
+		t.Fatal("overlapping files were not rewritten")
+	}
+}

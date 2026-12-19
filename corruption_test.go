@@ -224,7 +224,12 @@ func TestCompactionStopsOnCorruption(t *testing.T) {
 	defer db.Close()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		err := db.Put([]byte("x"), []byte("y"))
+		// Writing the first key as well makes each new L0 file overlap the
+		// existing tables, so compaction has to read them.
+		err := db.Put([]byte("key-00000"), []byte("y"))
+		if err == nil {
+			err = db.Put([]byte("x"), []byte("y"))
+		}
 		if err != nil {
 			if !errors.Is(err, ErrCorruption) {
 				t.Fatalf("want ErrCorruption, got %v", err)

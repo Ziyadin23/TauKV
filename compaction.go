@@ -3,6 +3,7 @@ package taukv
 import (
 	"bytes"
 	"errors"
+	"slices"
 
 	"github.com/Ziyadin23/TauKV/internal/base"
 	"github.com/Ziyadin23/TauKV/internal/iterator"
@@ -39,6 +40,18 @@ func keyRange(files []*fileMeta) (smallest, largest []byte) {
 		}
 	}
 	return smallest, largest
+}
+
+// disjoint reports whether no two files cover overlapping user key ranges.
+func disjoint(files []*fileMeta) bool {
+	sorted := slices.Clone(files)
+	slices.SortFunc(sorted, func(a, b *fileMeta) int { return bytes.Compare(a.smallestUser(), b.smallestUser()) })
+	for i := 1; i < len(sorted); i++ {
+		if bytes.Compare(sorted[i-1].largestUser(), sorted[i].smallestUser()) >= 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func overlappingFiles(files []*fileMeta, smallest, largest []byte) []*fileMeta {
@@ -152,15 +165,21 @@ func isBaseLevelForKey(v *version, outputLevel int, ukey []byte) bool {
 // the result.
 func (db *DB) runCompaction(c *compaction, v *version) error {
 	outputLevel := c.level + 1
-	if c.level > 0 && len(c.inputs[0]) == 1 && len(c.inputs[1]) == 0 {
-		// Trivial move: nothing to merge with, so the file changes level
-		// without being rewritten.
-		f := c.inputs[0][0]
+	if len(c.inputs[1]) == 0 && (c.level > 0 && len(c.inputs[0]) == 1 || c.level == 0 && disjoint(c.inputs[0])) {
+		// Trivial move: nothing to merge with, so the files change level
+		// without being rewritten. For L0 this requires that the inputs, which
+		// are all of L0, overlap neither each other nor L1, so no version
+		// is left behind that the moved files could shadow incorrectly.
 		var edit versionEdit
-		edit.deleteFile(f.num)
-		edit.addFile(outputLevel, f)
+		for _, f := range c.inputs[0] {
+			edit.deleteFile(f.num)
+			edit.addFile(outputLevel, f)
+		}
+		last := c.inputs[0][len(c.inputs[0])-1]
 		err := db.logAndApply(&edit, func() {
-			db.compactPointer[c.level] = append([]byte(nil), f.largestUser()...)
+			if c.level > 0 {
+				db.compactPointer[c.level] = append([]byte(nil), last.largestUser()...)
+			}
 		})
 		if err == nil {
 			db.counters.compactions.Add(1)

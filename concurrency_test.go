@@ -96,7 +96,9 @@ func TestReadersDoNotBlockOnCompaction(t *testing.T) {
 	defer db.Close()
 	defer close(release)
 	for i := 0; i < 5000 && !isClosed(paused); i++ {
-		db.Put(fmt.Appendf(nil, "key-%05d", i), make([]byte, 40))
+		// Cycling over a small key range makes the L0 files overlap, so
+		// compaction has to merge them.
+		db.Put(fmt.Appendf(nil, "key-%05d", i%300), make([]byte, 40))
 	}
 	select {
 	case <-paused:
