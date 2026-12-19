@@ -511,3 +511,47 @@ func TestInvalidFirstSetInPipelineFailsAlone(t *testing.T) {
 		t.Fatalf("replies = %s, %s", a, b)
 	}
 }
+
+// expectReply reads one reply within a short deadline.
+func (c *client) expectReply(want string) {
+	c.t.Helper()
+	c.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	defer c.conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+	if got := c.read().String(); got != want {
+		c.t.Fatalf("reply = %s, want %s", got, want)
+	}
+}
+
+func TestRepliesFlushedBeforeBlankLine(t *testing.T) {
+	ts := startServer(t, Config{})
+	c := dial(t, ts.addr)
+	// A plain SET followed by nothing but a blank line: the reply must not
+	// wait for the next command.
+	if _, err := c.conn.Write([]byte("SET a b\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	c.expectReply("OK")
+	if _, err := c.conn.Write([]byte("GET a\r\n*0\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	c.expectReply(`"b"`)
+}
+
+func TestRepliesFlushedBeforePartialCommand(t *testing.T) {
+	ts := startServer(t, Config{})
+	c := dial(t, ts.addr)
+	if _, err := c.conn.Write([]byte("GET x\r\n*1\r\n$4\r\nPI")); err != nil {
+		t.Fatal(err)
+	}
+	c.expectReply("(nil)")
+	if _, err := c.conn.Write([]byte("NG\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	c.expectReply("PONG")
+	// The same with a SET run ending in a partial command.
+	if _, err := c.conn.Write([]byte("SET a 1\r\nSET b 2\r\n*3\r\n$3\r\nSE")); err != nil {
+		t.Fatal(err)
+	}
+	c.expectReply("OK")
+	c.expectReply("OK")
+}

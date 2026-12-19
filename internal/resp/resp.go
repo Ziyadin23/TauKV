@@ -58,6 +58,79 @@ func NewReader(r io.Reader) *Reader {
 // not yet parsed. Zero means the client is waiting for replies.
 func (r *Reader) Buffered() int { return r.br.Buffered() }
 
+// CommandBuffered reports whether the bytes already read from the connection
+// contain a complete command, so that ReadCommand would return without
+// waiting for the network. Blank lines and empty arrays carry no command and
+// are looked past. Malformed input counts as complete, since ReadCommand
+// reports its error at once. Zero buffered bytes, a blank line or a partial
+// command mean the client is waiting for replies.
+func (r *Reader) CommandBuffered() bool {
+	buf, _ := r.br.Peek(r.br.Buffered())
+	budget := int64(MaxCommandBytes)
+	for len(buf) > 0 {
+		nl := bytes.IndexByte(buf, '\n')
+		if buf[0] != '*' {
+			// Inline command.
+			if nl < 0 {
+				return len(buf) >= MaxInlineLen
+			}
+			if nl+1 > MaxInlineLen || len(bytes.Trim(buf[:nl], " \t\r")) > 0 {
+				return true
+			}
+			buf = buf[nl+1:] // blank line
+			continue
+		}
+		n, rest, ok, done := bufferedHeader(buf, nl, '*')
+		if !done {
+			return false
+		}
+		if !ok || n > MaxArgs {
+			return true
+		}
+		buf = rest
+		if n <= 0 {
+			continue // "*0" and "*-1" carry no command
+		}
+		for ; n > 0; n-- {
+			nl := bytes.IndexByte(buf, '\n')
+			size, rest, ok, done := bufferedHeader(buf, nl, '$')
+			if !done {
+				return false
+			}
+			if !ok || size > budget {
+				return true
+			}
+			if int64(len(rest)) < size+2 {
+				return false
+			}
+			if rest[size] != '\r' || rest[size+1] != '\n' {
+				return true
+			}
+			budget -= size
+			buf = rest[size+2:]
+		}
+		return true
+	}
+	return false
+}
+
+// bufferedHeader parses an array or bulk header at the start of buf, whose
+// first newline is at nl. done is false if the line is incomplete; ok is
+// false if it is malformed.
+func bufferedHeader(buf []byte, nl int, prefix byte) (n int64, rest []byte, ok, done bool) {
+	if nl < 0 {
+		return 0, nil, false, false
+	}
+	if nl > 33 || nl == 0 || buf[nl-1] != '\r' || buf[0] != prefix {
+		return 0, nil, false, true
+	}
+	n, ok = parseInt(buf[1 : nl-1])
+	if prefix == '$' && n < 0 {
+		ok = false
+	}
+	return n, buf[nl+1:], ok, true
+}
+
 // readLine reads a line terminated by \r\n and returns it without the
 // terminator. Lines longer than max are rejected.
 func (r *Reader) readLine(max int) ([]byte, error) {

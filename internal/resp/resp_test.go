@@ -211,3 +211,81 @@ func TestCommandSizeCap(t *testing.T) {
 		t.Fatalf("err = %v, want protocol error", err)
 	}
 }
+
+func TestCommandBuffered(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want bool
+	}{
+		{"empty", "", false},
+		{"complete array", "*1\r\n$4\r\nPING\r\n", true},
+		{"complete after blank line", "\r\n*1\r\n$4\r\nPING\r\n", true},
+		{"inline", "PING\r\n", true},
+		{"inline without newline", "PING", false},
+		{"blank only", "\r\n", false},
+		{"blanks and spaces", "\r\n  \t\r\n\n", false},
+		{"empty array", "*0\r\n", false},
+		{"null array", "*-1\r\n", false},
+		{"empty arrays then inline", "*0\r\n*-1\r\nGET x\r\n", true},
+		{"set then blank", "\r\n", false},
+		{"header only", "*1\r\n", false},
+		{"partial header", "*1", false},
+		{"partial bulk header", "*1\r\n$4", false},
+		{"partial bulk", "*1\r\n$4\r\nPI", false},
+		{"missing final CRLF", "*1\r\n$4\r\nPING", false},
+		{"two args, second missing", "*2\r\n$3\r\nGET\r\n", false},
+		{"bad array length", "*x\r\n", true},
+		{"too many args", "*2000000\r\n", true},
+		{"bad bulk header", "*1\r\nfoo\r\n", true},
+		{"bad bulk length", "*1\r\n$-5\r\n", true},
+		{"bad bulk terminator", "*1\r\n$1\r\nabc\r\n", true},
+		{"bad inline quotes", "GET \"x\r\n", true},
+		{"command too large", "*2\r\n$1\r\na\r\n$536870912\r\n", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := NewReader(strings.NewReader(c.in))
+			r.br.Peek(len(c.in)) // fill the buffer
+			if c.in == "" {
+				r.br.Peek(1)
+			}
+			if got := r.CommandBuffered(); got != c.want {
+				t.Fatalf("CommandBuffered(%q) = %v, want %v", c.in, got, c.want)
+			}
+			if r.br.Buffered() != len(c.in) {
+				t.Fatalf("CommandBuffered consumed input")
+			}
+		})
+	}
+}
+
+func TestCommandBufferedDoesNotAllocate(t *testing.T) {
+	in := "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$100\r\n" + strings.Repeat("v", 100) + "\r\n"
+	r := NewReader(strings.NewReader(in))
+	r.br.Peek(len(in))
+	if n := testing.AllocsPerRun(100, func() { r.CommandBuffered() }); n != 0 {
+		t.Fatalf("CommandBuffered allocates %v times", n)
+	}
+}
+
+// FuzzCommandBuffered checks that when CommandBuffered reports a command,
+// ReadCommand does not run out of input looking for it.
+func FuzzCommandBuffered(f *testing.F) {
+	f.Add([]byte("*2\r\n$3\r\nGET\r\n$1\r\nk\r\n"))
+	f.Add([]byte("\r\n*0\r\nPING\r\n"))
+	f.Add([]byte("*1\r\n$4\r\nPI"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 60<<10 {
+			return
+		}
+		r := NewReader(bytes.NewReader(data))
+		r.br.Peek(len(data))
+		if !r.CommandBuffered() {
+			return
+		}
+		if _, err := r.ReadCommand(); errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("CommandBuffered true but ReadCommand = %v", err)
+		}
+	})
+}

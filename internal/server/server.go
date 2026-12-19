@@ -197,7 +197,7 @@ func (s *Server) handle(c net.Conn) {
 		}
 		s.totalCmds.Add(1)
 		var quit bool
-		if batchableSet(args) && r.Buffered() > 0 {
+		if batchableSet(args) && r.CommandBuffered() {
 			var err error
 			pending, err = s.execSetRun(w, r, args)
 			if err != nil {
@@ -209,7 +209,7 @@ func (s *Server) handle(c net.Conn) {
 		}
 		// Pipelining: replies are flushed only once every command already
 		// received has been executed.
-		if quit || (pending == nil && r.Buffered() == 0) {
+		if quit || (pending == nil && !r.CommandBuffered()) {
 			if err := w.Flush(); err != nil {
 				return
 			}
@@ -261,7 +261,7 @@ func (s *Server) execSetRun(w *resp.Writer, r *resp.Reader, first [][]byte) (nex
 	var b taukv.Batch
 	b.Put(first[1], first[2])
 	n, size := 1, len(first[1])+len(first[2])
-	for r.Buffered() > 0 && n < maxSetRun && size < maxSetRunBytes {
+	for r.CommandBuffered() && n < maxSetRun && size < maxSetRunBytes {
 		args, err := r.ReadCommand()
 		if err != nil {
 			readErr = err
