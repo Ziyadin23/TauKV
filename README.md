@@ -143,7 +143,7 @@ flowchart LR
     API[taukv API<br/>Put · Get · Delete · Write · Scan]
     API -- 1 append --> WAL[(WAL<br/>NNNNNN.log)]
     API -- 2 insert --> MEM[active memtable<br/>skip list]
-    MEM -- full: freeze --> IMM[frozen memtable]
+    MEM -- full: freeze --> IMM[frozen memtables<br/>queue, default 2]
     IMM -- background flush --> L0
     subgraph SSTables
         L0[L0 · overlapping files] -- compaction --> L1[L1 · sorted, 10 MiB]
@@ -157,9 +157,10 @@ flowchart LR
 concurrent writers are combined into one record and share one fsync), then
 inserted into the active memtable, a lock-free skip list. When the memtable
 reaches its size limit it is frozen, a new memtable and WAL take over, and a
-background goroutine writes the frozen memtable to an L0 SSTable.
+background goroutine writes frozen memtables to L0 SSTables, oldest first.
+Writers wait only when the queue of frozen memtables is full.
 
-**Read path:** active memtable → frozen memtable → L0 files newest to oldest →
+**Read path:** active memtable → frozen memtables newest to oldest → L0 files newest to oldest →
 one file per deeper level. A table whose Bloom filter rules the key out is
 skipped without reading any block. Data blocks go through an LRU cache.
 
@@ -248,7 +249,7 @@ TauKV wins on throughput because it executes commands on all cores while
 Redis uses one thread. Redis wins when every write is fsynced, because
 TauKV's flushes and compactions add fsyncs of their own, and Redis has much
 steadier tail latency. Engine numbers: Bloom filters avoid 99% of disk reads
-for missing keys (8× faster lookups); write amplification is 3.3 for
+for missing keys (8× faster lookups); write amplification is 2.3 for
 sequential and 7.4 for random inserts (WAL included).
 
 Full numbers, commands and analysis: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).

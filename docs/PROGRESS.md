@@ -64,16 +64,22 @@
     invalid SET failed every SET pipelined with it; replies stalled while
     the buffer held only a blank line or a partial command (D25).
 
+- Performance work (towards v0.2.0), see `docs/BENCHMARKS.md` section 3:
+  L0→L1 trivial moves (sequential write amplification 3.33 → 2.27); a queue
+  of frozen memtables (D26); old WALs synced and closed in the background,
+  with each WAL made durable only after its predecessor (D27); the directory
+  entry of a new WAL synced on its first sync (D28); SSTable writeback
+  started every 1 MiB (D29); `BenchmarkPutLatency` and
+  `Stats.WriteStallTime`. The sequential-insert slowdown could not be
+  reproduced.
+
 ## Next
-- Root-cause the sequential-insert slowdown during compaction.
-- Lower-priority or fewer fsyncs for flushes/compactions under `-sync always`.
-- More than one frozen memtable and concurrent compactions to cut tail latency.
+- Concurrent compactions (L0→L1 alongside deeper levels) to raise compaction
+  throughput, which now drives the remaining long write stalls.
+- Close the 1.4× gap to Redis for durable SETs (`-sync always`); background
+  fsyncs were not shown to be the cause.
 
 ## Known issues
-- Sequential inserts are slower than random inserts while compaction runs
-  (WAL `write(2)` calls take twice as long); root cause not found yet. See
-  `docs/BENCHMARKS.md`.
-- With `-sync always`, flush and compaction fsyncs compete with WAL fsyncs,
-  making TauKV about 1.4× slower than Redis for durable SETs.
-- Tail latency spikes (tens to hundreds of ms) during flushes, compactions and
-  write stalls.
+- Writers stall for up to seconds when L0 reaches the stop trigger under
+  sustained random writes.
+- With `-sync always`, TauKV is about 1.4× slower than Redis for durable SETs.

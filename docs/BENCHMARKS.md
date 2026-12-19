@@ -58,14 +58,11 @@ TMPDIR=~/.cache/taukv-bench go test -run '^$' -bench . -benchtime 2s -count 5 .
   one fsync takes several milliseconds; group commit spreads it over all
   waiting writers, but the throughput is still two orders of magnitude below
   `SyncOff`.
-- **Sequential inserts measured slower than random inserts.** This is not
-  what an LSM tree should do, and it is reproducible here. With compaction
-  disabled, sequential puts take 2.95 µs vs 3.70 µs for random ones, as
-  expected; with compaction on, an execution trace shows the WAL `write(2)`
-  calls themselves taking twice as long (3.3 µs vs 1.7 µs) while L0→L1
-  compactions run. No lock contention was found (mutex profile: ~20 ms of
-  waiting over the whole run). I have not found the root cause; it is listed
-  as an open issue.
+- **Sequential inserts measured slower than random inserts** in this
+  session (12.0 vs 7.35 µs). A later investigation (2026-12-19) could not
+  reproduce it on either this commit or the current one: sequential puts took
+  6.1–6.4 µs and random puts 6.8–7.0 µs, with no write stalls in either. The
+  earlier figure most likely reflects a disturbed session; see section 3.
 - **Point reads that hit** cost about 6.5 µs: the data set is three times the
   block cache, so most lookups read a 4 KiB block with `pread` (served by the
   OS page cache), verify its CRC and scan it linearly.
@@ -97,16 +94,17 @@ options, measured after all compactions finished:
 
 | workload | WAL | flush | compaction | total write amp. | flush + compaction only | final shape |
 |----------|-----|-------|------------|------------------|-------------------------|-------------|
-| sequential inserts | 142 MB | 126 MB | 126 MB | 3.33 | 2.13 | L1 9 MB, L2 103 MB, L3 14 MB |
+| sequential inserts | 142 MB | 126 MB | 0 MB | 2.27 | 1.06 | L1 9 MB, L2 103 MB, L3 14 MB |
 | random inserts | 143 MB | 126 MB | 606 MB | 7.35 | 6.15 | L1 9 MB, L2 104 MB, L3 13 MB |
 | random overwrites of 250k keys | 142 MB | 120 MB | 286 MB | 4.65 | 3.44 | L1 9 MB, L2 31 MB |
 
 - The WAL writes about 1.2× the user data (record header, batch header and
   length prefixes).
-- **Sequential** keys never overlap existing files: each L0→L1 compaction
-  rewrites the data once, and every deeper move is a *trivial move* (the file
-  changes level in the manifest without being rewritten). Compaction bytes
-  equal flush bytes.
+- **Sequential** keys never overlap existing files, so every compaction is a
+  *trivial move*: the files change level in the manifest without being
+  rewritten. This includes L0→L1 when the L0 files overlap neither each other
+  nor L1 (measured at the current commit; at v0.1.0, L0→L1 always rewrote the
+  data, giving 126 MB of compaction and a total of 3.33).
 - **Random** keys overlap every level, so data is rewritten each time it moves
   down: about 4.8 extra copies with only three levels in use. Leveled
   compaction trades this write cost for reads that touch at most one file per
@@ -207,6 +205,43 @@ while L0 was full.
 compaction fsyncs less often or with lower priority than WAL fsyncs; for tail
 latency, a larger memtable or more than one frozen memtable (so writers do
 not wait for a flush), and running compactions concurrently.
+
+## 3. Changes since v0.1.0
+
+Measured on 2026-12-19 on the same machine, with each change compared against
+the commit before it in interleaved runs (5–6 repetitions, medians and
+ranges). The machine was noisier than on 2026-12-08: maximum latencies of
+0.5–3 s appeared in every variant, so only differences that held across
+repetitions are listed.
+
+`BenchmarkPutLatency` (random 116-byte puts) reports per-operation
+percentiles and the time writers spent stalled:
+
+```sh
+TMPDIR=~/.cache/taukv-bench go test -run '^$' -bench PutLatency -benchtime 600000x -count 5 .
+```
+
+| change | what it measured | before | after |
+|--------|------------------|--------|-------|
+| L0→L1 trivial moves | write amp., sequential inserts | 3.33 | 2.27 |
+| Queue of frozen memtables (`MaxFrozenMemtables`, default 2) | write stalls, 8 writers, `SyncOff`, 1.5M puts | 13 | 5 |
+| Old WAL synced and closed in the background on rotation | max latency, 1 writer, `SyncOff` | 43.8 ms (12–226) | 15.9 ms (6.7–110) |
+| Directory of a new WAL synced on its first sync | max latency, 1 writer, `SyncOff` | 16.9 ms (12–2000) | 0.49 ms (0.36–2800) |
+| SSTable writeback started every 1 MiB | max latency, `SyncBatch`, 1 / 8 writers | 26.9 / 42.0 ms | 3.4 / 2.8 ms |
+| SSTable writeback started every 1 MiB | p99.9, `SyncBatch`, 8 writers | 572 µs | 238 µs |
+
+- p50, p99 and p99.9 did not change with the frozen-memtable queue (about
+  6 / 14 / 28 µs for one writer and 25 / 82 / 200–450 µs for eight): flush
+  stalls were never the cause of those percentiles. The queue removes most
+  flush stalls; the remaining long stalls come from the L0 stop trigger, that
+  is, from compaction throughput.
+- A LevelDB-style slowdown (a 1 ms delay per write while L0 is near the stop
+  trigger) cut the maximum but raised p99 at 8 writers from 81 µs to 1.1 ms
+  and lowered throughput by 40%, so it was not adopted.
+- Durable SETs (`-sync always`) did not measurably change, in
+  `BenchmarkPutRandomParallel/sync=always` or in redis-benchmark: the runs
+  were bimodal on this machine and the differences reversed between batches.
+  The 1.4× gap to Redis in section 2 is still open.
 
 ## Reproducing
 
