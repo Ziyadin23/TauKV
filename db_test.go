@@ -268,3 +268,28 @@ func TestConcurrentReadWrite(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// TestCloseReportsBackgroundError checks that Close returns the sticky error
+// of a failed background task, and nil otherwise.
+func TestCloseReportsBackgroundError(t *testing.T) {
+	db := openTest(t, t.TempDir(), nil)
+	if err := db.Put([]byte("k"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("clean Close: %v", err)
+	}
+
+	boom := errors.New("injected flush failure")
+	db = openTest(t, t.TempDir(), nil)
+	db.setBgErr(boom)
+	if err := db.Close(); !errors.Is(err, boom) {
+		t.Fatalf("Close = %v, want %v", err, boom)
+	}
+
+	db = openTest(t, t.TempDir(), nil)
+	db.setBgErr(errCompactionAborted)
+	if err := db.Close(); err != nil {
+		t.Fatalf("shutdown sentinel leaked: %v", err)
+	}
+}

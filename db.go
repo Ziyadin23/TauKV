@@ -505,5 +505,13 @@ func (db *DB) Close() error {
 	if cerr := db.lock.Close(); err == nil {
 		err = cerr
 	}
+	// A failed flush, compaction or sync means the database did not do all
+	// it was asked to; report it rather than a clean shutdown.
+	db.mu.RLock()
+	bgErr := db.bgErr
+	db.mu.RUnlock()
+	if err == nil && !errors.Is(bgErr, errCompactionAborted) {
+		err = bgErr
+	}
 	return err
 }
