@@ -39,9 +39,13 @@ func (db *DB) Scan(start, end []byte) *Iterator {
 	if db.closed.Load() {
 		return &Iterator{err: ErrClosed, closed: true}
 	}
-	seq := db.lastSeq.Load()
+	if h := db.opts.testBeforeReadState; h != nil {
+		h()
+	}
+	// seq is loaded after the state, under the lock; see Get.
 	db.mu.RLock()
 	mem, imm, v := db.mem, db.imm, db.current
+	seq := db.lastSeq.Load()
 	v.ref()
 	db.mu.RUnlock()
 

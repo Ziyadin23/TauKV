@@ -85,7 +85,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    G[Get key] --> SN[snapshot = lastSeq;<br/>grab refs to active memtable,<br/>frozen memtable, current version]
+    G[Get key] --> SN[grab refs to active memtable,<br/>frozen memtable, current version;<br/>snapshot = lastSeq under the same lock]
     SN --> AM{active memtable}
     AM -- found --> RES
     AM -- miss --> FM{frozen memtable}
@@ -277,12 +277,15 @@ without deadlock.
 
 ### Snapshot reads
 
-A read first loads `lastSeq` (atomic), then copies `mem`, `imm` and `current`
-(taking a version reference) under a read lock. Every entry with
-`seq <= lastSeq` was inserted before `lastSeq` was published, and at the moment
-the pointers are copied it lives in one of those three places (rotation and
-flush installs swap them atomically under `mu`). The read then runs without
-any lock and ignores entries with a higher sequence number, so `Get` and
+A read copies `mem`, `imm` and `current` (taking a version reference) under a
+read lock and loads `lastSeq` (atomic) before releasing it. Every entry with
+`seq <= lastSeq` was inserted before `lastSeq` was published, and because
+rotation, flush installs and compaction installs all take the lock
+exclusively, none of them can run between the copy and the load: the entries
+live in one of the three captured places. Loading `lastSeq` first would be
+wrong, since a flush or compaction in between drops the shadowed versions
+(D14) that the older snapshot still needs. The read then runs without any
+lock and ignores entries with a higher sequence number, so `Get` and
 `Scan` see a consistent point-in-time view and a batch is visible all at once.
 
 ## 11. Corruption handling

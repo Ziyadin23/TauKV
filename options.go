@@ -66,6 +66,10 @@ type Options struct {
 	// testCompactionHook, if set, is called by the compactor for every
 	// entry it merges. Tests use it to hold a compaction in progress.
 	testCompactionHook func()
+	// testBeforeReadState, if set, is called by Get and Scan just before they
+	// capture the state they read from. Tests use it to change the database
+	// at the worst possible moment.
+	testBeforeReadState func()
 }
 
 func (o *Options) withDefaults() Options {

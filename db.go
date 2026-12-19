@@ -422,11 +422,18 @@ func (db *DB) Get(key []byte) ([]byte, error) {
 	if db.closed.Load() {
 		return nil, ErrClosed
 	}
-	// Load the snapshot before the state: everything up to seq is then
-	// guaranteed to be in mem, imm or the version (see docs/PLAN.md).
-	seq := db.lastSeq.Load()
+	if h := db.opts.testBeforeReadState; h != nil {
+		h()
+	}
+	// Load the snapshot after capturing the state, while still holding the
+	// lock: rotations and installs of flushes and compactions need it
+	// exclusively, so nothing can drop a version at or below seq from the
+	// captured mem, imm and version in between. Loading seq first would let
+	// a flush or compaction discard shadowed versions the snapshot needs
+	// (D14). See docs/PLAN.md.
 	db.mu.RLock()
 	mem, imm, v := db.mem, db.imm, db.current
+	seq := db.lastSeq.Load()
 	v.ref()
 	db.mu.RUnlock()
 	defer v.unref()
