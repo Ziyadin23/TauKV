@@ -116,3 +116,14 @@ Each entry: the decision, the alternatives considered, and why.
 - **Decision:** a two-stage build produces a static binary (`CGO_ENABLED=0`) in an Alpine image. The server runs as an unprivileged user and listens on `0.0.0.0:6380` inside the container, with `/data` as a volume.
 - **Alternatives:** `scratch` or distroless images.
 - **Why:** Alpine keeps the image at about 12 MB and still offers a shell for debugging. A non-root user in a `/data` directory it owns works with named volumes without extra setup.
+
+## D24. Read snapshots are taken after the state, under the state lock
+- **Decision:** `Get` and `Scan` capture the memtables and the current version under `db.mu` (read lock) and load the last sequence number before releasing it.
+- **Alternatives:** load the sequence number first, then the state (the original order); keep every version in flushed tables.
+- **Why:** flushes (D14) and compactions drop shadowed versions, and they install their result under `db.mu`. With the sequence loaded first, a flush landing between the two steps could remove the only version visible at that sequence. Under the lock nothing is installed, and writers publish the sequence only after inserting into the memtable, so every entry up to it is in the captured state.
+
+## D25. Replies are flushed when no complete command is buffered
+- **Decision:** the server flushes pending replies whenever the bytes already read do not contain a complete command (`resp.Reader.CommandBuffered`), and combines pipelined SETs only while complete commands are buffered.
+- **Alternatives:** flush when the read buffer is empty (the original rule).
+- **Why:** a buffer holding only a blank line or part of a command is not empty, but reading on blocks on the network while earlier replies sit unsent; a client waiting for them hangs. The check walks the buffered lengths without copying, so it costs little per command.
+

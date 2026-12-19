@@ -51,6 +51,19 @@
   release workflow building Linux/macOS/Windows binaries on version tags;
   final README; `v0.1.0` tagged.
 
+- Post-release audit and fixes (towards v0.2.0), each with a regression test:
+  - Engine: `Get`/`Scan` loaded their snapshot sequence before capturing the
+    state, so a flush or compaction landing in between could drop the version
+    the snapshot needed (D24); a compaction whose manifest write failed after
+    the rename deleted tables the manifest listed; a missing MANIFEST made
+    `Open` delete every table (now a corruption error); `Close` hid a sticky
+    background error; failed recovery leaked a table reader.
+  - Server: transient accept errors (EMFILE, ECONNABORTED) stopped the
+    server (now retried with backoff); declared bulk and array sizes were
+    allocated before any data arrived (512 MiB from 16 bytes of input); one
+    invalid SET failed every SET pipelined with it; replies stalled while
+    the buffer held only a blank line or a partial command (D25).
+
 ## Next
 - Root-cause the sequential-insert slowdown during compaction.
 - Lower-priority or fewer fsyncs for flushes/compactions under `-sync always`.
