@@ -326,9 +326,15 @@ func (db *DB) logAndApply(edit *versionEdit, install func()) error {
 	}
 	db.mu.RUnlock()
 
-	if err := manifest.Write(db.dir, m); err != nil {
-		// Drop the new version without deleting any file: the files it
-		// added are not referenced anywhere and are cleaned up on Open.
+	err := manifest.Write(db.dir, m)
+	if err == nil && db.opts.testManifestWriteHook != nil {
+		err = db.opts.testManifestWriteHook(edit)
+	}
+	if err != nil {
+		// Drop the new version without deleting any file. The manifest may
+		// nevertheless be durable (the rename can succeed before the
+		// directory sync fails), so the files the edit added must stay; if
+		// the manifest does not list them, Open cleans them up.
 		for _, files := range next.levels {
 			for _, f := range files {
 				f.refs.Add(-1)

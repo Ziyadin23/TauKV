@@ -70,6 +70,11 @@ type Options struct {
 	// capture the state they read from. Tests use it to change the database
 	// at the worst possible moment.
 	testBeforeReadState func()
+	// testManifestWriteHook, if set, is called with the edit after every
+	// successful manifest write; a non-nil result is treated as a failed write. It
+	// simulates a rename that reached the disk followed by a failed fsync of
+	// the directory.
+	testManifestWriteHook func(edit *versionEdit) error
 }
 
 func (o *Options) withDefaults() Options {

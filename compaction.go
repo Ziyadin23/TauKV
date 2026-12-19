@@ -183,6 +183,8 @@ func (db *DB) runCompaction(c *compaction, v *version) error {
 		hasLast  bool
 		n        int
 	)
+	// abort discards the outputs of a compaction that failed before the
+	// manifest was written.
 	abort := func(err error) error {
 		if w != nil {
 			w.Abort()
@@ -272,7 +274,15 @@ func (db *DB) runCompaction(c *compaction, v *version) error {
 		}
 	})
 	if err != nil {
-		return abort(err)
+		// The manifest write may have reached the disk before failing (the
+		// rename succeeded, the directory sync did not), in which case it
+		// lists the outputs. Deleting them would make the next Open fail, so
+		// only release the readers; Open removes the files if they are
+		// unreferenced.
+		for _, f := range outputs {
+			f.reader.Close()
+		}
+		return err
 	}
 	db.counters.compactions.Add(1)
 	return nil

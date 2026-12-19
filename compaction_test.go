@@ -2,12 +2,16 @@ package taukv
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"slices"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Ziyadin23/TauKV/internal/manifest"
 )
 
 // compactOpts returns options with tiny sizes so that flushes and
@@ -359,5 +363,66 @@ func TestConcurrentScansWritesCompaction(t *testing.T) {
 	checkLevels(t, db)
 	if db.Stats().Compactions == 0 {
 		t.Fatal("expected compactions")
+	}
+}
+
+// TestCompactionManifestFailureKeepsOutputs fails the manifest write after the
+// new manifest is already in place, as a failed directory sync would. The
+// manifest then lists the compaction outputs, so they must not be deleted.
+func TestCompactionManifestFailureKeepsOutputs(t *testing.T) {
+	dir := t.TempDir()
+	opts := compactOpts()
+	opts.testManifestWriteHook = func(edit *versionEdit) error {
+		if len(edit.deleted) > 0 { // only compactions delete files
+			return errors.New("injected manifest failure")
+		}
+		return nil
+	}
+	db := openTest(t, dir, opts)
+	// Two flushes trigger one compaction; stop writing so that no later
+	// flush rewrites the manifest.
+	want := map[string]string{}
+	for i := 0; db.Stats().Flushes < 2; i++ {
+		k, v := fmt.Sprintf("key-%05d", i), fmt.Sprintf("val-%d", i)
+		if err := db.Put([]byte(k), []byte(v)); err != nil {
+			t.Fatal(err)
+		}
+		want[k] = v
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		db.mu.RLock()
+		bgErr := db.bgErr
+		db.mu.RUnlock()
+		if bgErr != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("compaction did not fail")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	db.Close()
+
+	// Every table the manifest lists must still exist.
+	m, err := manifest.Read(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Files) == 0 {
+		t.Fatal("manifest lists no tables")
+	}
+	for _, f := range m.Files {
+		if _, err := os.Stat(tableFileName(dir, f.Num)); err != nil {
+			t.Fatalf("table listed in the manifest was deleted: %v", err)
+		}
+	}
+
+	db = openTest(t, dir, compactOpts())
+	defer db.Close()
+	for k, v := range want {
+		if got := mustGet(t, db, k); got != v {
+			t.Fatalf("%s = %q, want %q", k, got, v)
+		}
 	}
 }
