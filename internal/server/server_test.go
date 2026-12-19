@@ -472,3 +472,42 @@ func TestServeReturnsErrorWhenListenerClosed(t *testing.T) {
 		t.Fatal("Serve did not return after the listener was closed")
 	}
 }
+
+func TestInvalidSetInPipelineFailsAlone(t *testing.T) {
+	ts := startServer(t, Config{})
+	c := dial(t, ts.addr)
+	var buf []byte
+	buf = resp.AppendCommand(buf, "SET", "a", "1")
+	buf = resp.AppendCommand(buf, "SET", strings.Repeat("k", taukv.MaxKeySize+1), "x")
+	buf = resp.AppendCommand(buf, "SET", "b", "2")
+	buf = resp.AppendCommand(buf, "GET", "a")
+	buf = resp.AppendCommand(buf, "GET", "b")
+	if _, err := c.conn.Write(buf); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for range 5 {
+		got = append(got, c.read().String())
+	}
+	if got[0] != "OK" || !strings.HasPrefix(got[1], "ERR(") || got[2] != "OK" || got[3] != `"1"` || got[4] != `"2"` {
+		t.Fatalf("replies = %q", got)
+	}
+}
+
+func TestInvalidFirstSetInPipelineFailsAlone(t *testing.T) {
+	ts := startServer(t, Config{})
+	c := dial(t, ts.addr)
+	var buf []byte
+	buf = resp.AppendCommand(buf, "SET", "k", strings.Repeat("v", taukv.MaxValueSize+1))
+	buf = resp.AppendCommand(buf, "SET", "b", "2")
+	buf = resp.AppendCommand(buf, "GET", "b")
+	if _, err := c.conn.Write(buf); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.read().String(); !strings.HasPrefix(got, "ERR(") {
+		t.Fatalf("first reply = %s, want an error", got)
+	}
+	if a, b := c.read().String(), c.read().String(); a != "OK" || b != `"2"` {
+		t.Fatalf("replies = %s, %s", a, b)
+	}
+}

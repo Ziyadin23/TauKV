@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"log/slog"
 	"net"
@@ -196,7 +197,7 @@ func (s *Server) handle(c net.Conn) {
 		}
 		s.totalCmds.Add(1)
 		var quit bool
-		if isPlainSet(args) && r.Buffered() > 0 {
+		if batchableSet(args) && r.Buffered() > 0 {
 			var err error
 			pending, err = s.execSetRun(w, r, args)
 			if err != nil {
@@ -233,6 +234,16 @@ func isPlainSet(args [][]byte) bool {
 	return len(args) == 3 && len(args[0]) == 3 && strings.EqualFold(string(args[0]), "set")
 }
 
+// batchableSet reports whether args is a plain SET the engine will accept.
+// Invalid ones are run alone so that only they get an error.
+func batchableSet(args [][]byte) bool {
+	return isPlainSet(args) && len(args[1]) <= taukv.MaxKeySize && len(args[2]) <= taukv.MaxValueSize
+}
+
+// maxSetOverhead bounds the encoded size of an operation beyond its key and
+// value: one kind byte and two uvarint lengths.
+const maxSetOverhead = 1 + 2*binary.MaxVarintLen64
+
 // Limits for combining pipelined SETs into one batch.
 const (
 	maxSetRun      = 1000
@@ -244,7 +255,8 @@ const (
 // -sync=always, one fsync for the whole run, like Redis's fsync per event
 // loop iteration. Every SET in the run is answered with OK after the batch
 // commits. The first command that is not a plain SET is returned so the
-// caller runs it next, which keeps the order of effects and replies.
+// caller runs it next, which keeps the order of effects and replies. A SET
+// the engine would reject ends the run too, so it fails alone.
 func (s *Server) execSetRun(w *resp.Writer, r *resp.Reader, first [][]byte) (next [][]byte, readErr error) {
 	var b taukv.Batch
 	b.Put(first[1], first[2])
@@ -255,14 +267,19 @@ func (s *Server) execSetRun(w *resp.Writer, r *resp.Reader, first [][]byte) (nex
 			readErr = err
 			break
 		}
-		if !isPlainSet(args) {
+		if !batchableSet(args) {
+			next = args
+			break
+		}
+		opSize := len(args[1]) + len(args[2])
+		if size+opSize+maxSetOverhead*(n+1) > taukv.MaxBatchSize {
 			next = args
 			break
 		}
 		s.totalCmds.Add(1)
 		b.Put(args[1], args[2])
 		n++
-		size += len(args[1]) + len(args[2])
+		size += opSize
 	}
 	err := s.db.Write(&b)
 	for i := 0; i < n; i++ {
