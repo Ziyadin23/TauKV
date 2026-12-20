@@ -24,6 +24,9 @@ type fileMeta struct {
 	reader   *sstable.Reader
 	path     string
 	refs     atomic.Int32
+	// compacting is set while a running compaction has the file as an
+	// input; guarded by DB.mu.
+	compacting bool
 }
 
 func (f *fileMeta) smallestUser() []byte { return base.UserKey(f.smallest) }

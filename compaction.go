@@ -13,11 +13,54 @@ import (
 // errCompactionAborted stops a compaction when the database is closing.
 var errCompactionAborted = errors.New("taukv: compaction aborted")
 
+// keySpan is an inclusive range of user keys.
+type keySpan struct{ lo, hi []byte }
+
+func (a keySpan) overlaps(b keySpan) bool {
+	return bytes.Compare(a.lo, b.hi) <= 0 && bytes.Compare(b.lo, a.hi) <= 0
+}
+
 // compaction merges inputs[0] (from level) with the overlapping
 // inputs[1] (from level+1) into new files in level+1.
+//
+// span[0] is the key range the compaction reads from level and span[1] the
+// range it reads and writes in level+1 (the union of all its inputs). Two
+// compactions that touch the same level with overlapping spans conflict and
+// never run together; see conflicts.
 type compaction struct {
 	level  int
 	inputs [2][]*fileMeta
+	span   [2]keySpan
+}
+
+// newCompaction builds a compaction of level with its key spans.
+func newCompaction(level int, in0, in1 []*fileMeta) *compaction {
+	c := &compaction{level: level}
+	c.inputs[0], c.inputs[1] = in0, in1
+	lo, hi := keyRange(in0)
+	c.span[0] = keySpan{lo, hi}
+	lo, hi = keyRange(slices.Concat(in0, in1))
+	c.span[1] = keySpan{lo, hi}
+	return c
+}
+
+// conflicts reports whether a and b cannot run at the same time: either is
+// an L0 compaction while the other is too (L0 files overlap, so they must
+// reach L1 in order), or they touch a common level with overlapping key
+// ranges. The second case covers two compactions of one level pair and a
+// compaction whose output level is the other's input level.
+func conflicts(a, b *compaction) bool {
+	if a.level == 0 && b.level == 0 {
+		return true
+	}
+	for i := 0; i < 2; i++ {
+		for j := 0; j < 2; j++ {
+			if a.level+i == b.level+j && a.span[i].overlaps(b.span[j]) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // maxBytesForLevel returns the size budget of a level >= 1.
@@ -64,58 +107,148 @@ func overlappingFiles(files []*fileMeta, smallest, largest []byte) []*fileMeta {
 	return out
 }
 
-// pickCompaction chooses the next compaction for version v, or returns nil.
-// L0 is compacted when it has too many files; otherwise the level that most
-// exceeds its size budget is compacted, one file at a time, round-robin by
-// key. Requires db.mu.
-func (db *DB) pickCompaction(v *version) *compaction {
-	if len(v.levels[0]) >= db.opts.L0CompactionTrigger {
-		c := &compaction{level: 0}
-		c.inputs[0] = append([]*fileMeta(nil), v.levels[0]...)
-		smallest, largest := keyRange(c.inputs[0])
-		c.inputs[1] = overlappingFiles(v.levels[1], smallest, largest)
-		return c
+// conflictsRunning reports whether c conflicts with a compaction in
+// progress or with the reserved one, if any. Requires db.mu.
+func (db *DB) conflictsRunning(c, reserved *compaction) bool {
+	if reserved != nil && conflicts(c, reserved) {
+		return true
 	}
-	best, bestScore := -1, 1.0
-	for level := 1; level < numLevels-1; level++ {
-		score := float64(v.levelBytes(level)) / float64(db.maxBytesForLevel(level))
-		if score >= bestScore {
-			best, bestScore = level, score
+	for _, r := range db.running {
+		if conflicts(c, r) {
+			return true
 		}
 	}
-	if best < 0 {
-		return nil
-	}
-	files := v.levels[best]
-	pick := files[0]
-	if ptr := db.compactPointer[best]; ptr != nil {
+	for _, files := range c.inputs {
 		for _, f := range files {
-			if bytes.Compare(f.smallestUser(), ptr) > 0 {
-				pick = f
-				break
+			if f.compacting {
+				return true
 			}
 		}
 	}
-	c := &compaction{level: best}
-	c.inputs[0] = []*fileMeta{pick}
-	c.inputs[1] = overlappingFiles(v.levels[best+1], pick.smallestUser(), pick.largestUser())
+	return false
+}
+
+// pickCompaction chooses the next compaction for version v that does not
+// conflict with those in progress, or returns nil. L0 is compacted when it
+// has too many files and no L0 compaction is running; if its compaction is
+// blocked by a running one, compactions that would conflict with it are not
+// started either, so that L0 is not starved. Otherwise the level that most
+// exceeds its size budget is compacted, one file at a time, round-robin by
+// key; when the next file of a level conflicts, later ones are tried, then
+// the next level. Requires db.mu.
+func (db *DB) pickCompaction(v *version) *compaction {
+	var reserved *compaction
+	if len(v.levels[0]) >= db.opts.L0CompactionTrigger && !db.l0Running() {
+		in0 := slices.Clone(v.levels[0])
+		smallest, largest := keyRange(in0)
+		c := newCompaction(0, in0, overlappingFiles(v.levels[1], smallest, largest))
+		if !db.conflictsRunning(c, nil) {
+			return c
+		}
+		reserved = c
+	}
+	type candidate struct {
+		level int
+		score float64
+	}
+	var cands []candidate
+	for level := 1; level < numLevels-1; level++ {
+		score := float64(v.levelBytes(level)) / float64(db.maxBytesForLevel(level))
+		if score >= 1 {
+			cands = append(cands, candidate{level, score})
+		}
+	}
+	// Highest score first; the deeper level wins a tie.
+	slices.SortFunc(cands, func(a, b candidate) int {
+		if a.score != b.score {
+			if a.score > b.score {
+				return -1
+			}
+			return 1
+		}
+		return b.level - a.level
+	})
+	for _, cand := range cands {
+		files := v.levels[cand.level]
+		start := 0
+		if ptr := db.compactPointer[cand.level]; ptr != nil {
+			for i, f := range files {
+				if bytes.Compare(f.smallestUser(), ptr) > 0 {
+					start = i
+					break
+				}
+			}
+		}
+		for k := range files {
+			pick := files[(start+k)%len(files)]
+			c := newCompaction(cand.level, []*fileMeta{pick},
+				overlappingFiles(v.levels[cand.level+1], pick.smallestUser(), pick.largestUser()))
+			if !db.conflictsRunning(c, reserved) {
+				return c
+			}
+		}
+	}
+	return nil
+}
+
+// l0Running reports whether an L0 compaction is in progress. Requires db.mu.
+func (db *DB) l0Running() bool {
+	for _, r := range db.running {
+		if r.level == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// startCompaction picks a compaction and registers it as running, or returns
+// nil. The caller must call finishCompaction when it is done. Requires db.mu.
+func (db *DB) startCompaction() *compaction {
+	c := db.pickCompaction(db.current)
+	if c == nil {
+		return nil
+	}
+	db.running = append(db.running, c)
+	for _, files := range c.inputs {
+		for _, f := range files {
+			f.compacting = true
+		}
+	}
 	return c
 }
 
-// needsCompaction reports whether a compaction should run. Requires db.mu.
+// finishCompaction unregisters c, whatever its outcome, and wakes the
+// workers and writers waiting for the state to change. Requires db.mu.
+func (db *DB) finishCompaction(c *compaction) {
+	if i := slices.Index(db.running, c); i >= 0 {
+		db.running = slices.Delete(db.running, i, i+1)
+	}
+	for _, files := range c.inputs {
+		for _, f := range files {
+			f.compacting = false
+		}
+	}
+	db.bgCond.Broadcast()
+}
+
+// needsCompaction reports whether a compaction is running or could start.
+// Requires db.mu.
 func (db *DB) needsCompaction() bool {
-	return !db.opts.DisableCompaction && db.pickCompaction(db.current) != nil
+	return !db.opts.DisableCompaction && (len(db.running) > 0 || db.pickCompaction(db.current) != nil)
 }
 
 func (db *DB) startCompactor() {
 	if db.opts.DisableCompaction {
 		return
 	}
-	db.bg.Add(1)
-	go db.compactLoop()
+	for i := 0; i < db.opts.MaxConcurrentCompactions; i++ {
+		db.bg.Add(1)
+		go db.compactLoop()
+	}
 }
 
-// compactLoop runs compactions one at a time until the database closes.
+// compactLoop is one compaction worker. It runs compactions until the
+// database closes or a background error occurs.
 func (db *DB) compactLoop() {
 	defer db.bg.Done()
 	for {
@@ -126,7 +259,7 @@ func (db *DB) compactLoop() {
 				db.mu.Unlock()
 				return
 			}
-			if c = db.pickCompaction(db.current); c != nil {
+			if c = db.startCompaction(); c != nil {
 				break
 			}
 			db.bgCond.Wait()
@@ -137,6 +270,9 @@ func (db *DB) compactLoop() {
 
 		err := db.runCompaction(c, v)
 		v.unref()
+		db.mu.Lock()
+		db.finishCompaction(c)
+		db.mu.Unlock()
 		if errors.Is(err, errCompactionAborted) {
 			return
 		}
@@ -174,6 +310,9 @@ func (db *DB) runCompaction(c *compaction, v *version) error {
 		for _, f := range c.inputs[0] {
 			edit.deleteFile(f.num)
 			edit.addFile(outputLevel, f)
+		}
+		if h := db.opts.testBeforeInstall; h != nil {
+			h(c)
 		}
 		last := c.inputs[0][len(c.inputs[0])-1]
 		err := db.logAndApply(&edit, func() {
@@ -239,7 +378,7 @@ func (db *DB) runCompaction(c *compaction, v *version) error {
 			}
 		}
 		if db.opts.testCompactionHook != nil {
-			db.opts.testCompactionHook()
+			db.opts.testCompactionHook(c)
 		}
 		ikey := m.Key()
 		ukey := base.UserKey(ikey)
@@ -278,6 +417,9 @@ func (db *DB) runCompaction(c *compaction, v *version) error {
 		}
 	}
 
+	if h := db.opts.testBeforeInstall; h != nil {
+		h(c)
+	}
 	var edit versionEdit
 	for _, files := range c.inputs {
 		for _, f := range files {

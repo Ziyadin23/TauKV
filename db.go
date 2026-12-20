@@ -80,6 +80,9 @@ type DB struct {
 	// compactPointer[level] is the largest user key of the last file
 	// compacted from level, for round-robin file selection.
 	compactPointer [numLevels][]byte
+	// running lists the compactions in progress; they never conflict with
+	// each other (see conflicts).
+	running []*compaction
 
 	// Writers queue here; the writer at the head commits the whole queue
 	// as one group (see write.go).

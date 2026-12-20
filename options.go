@@ -64,13 +64,21 @@ type Options struct {
 	// TargetFileSize is the size at which compaction output files are split.
 	// Default 2 MiB.
 	TargetFileSize int64
+	// MaxConcurrentCompactions is the number of background compaction workers.
+	// Compactions run together only when their key ranges do not conflict
+	// (D30); 1 runs them one at a time. Default 1.
+	MaxConcurrentCompactions int
 	// DisableCompaction stops background compactions (used by tests and
 	// benchmarks). Flushes still happen.
 	DisableCompaction bool
 
-	// testCompactionHook, if set, is called by the compactor for every
-	// entry it merges. Tests use it to hold a compaction in progress.
-	testCompactionHook func()
+	// testCompactionHook, if set, is called by a compaction worker for every
+	// entry it merges, with the compaction it works on. Tests use it to hold
+	// a compaction in progress.
+	testCompactionHook func(c *compaction)
+	// testBeforeInstall, if set, is called by a compaction right before it
+	// installs its result. Tests use it to make installs coincide.
+	testBeforeInstall func(c *compaction)
 	// testFlushHook, if set, is called by the flusher before it writes a
 	// frozen memtable. Tests use it to hold flushes back.
 	testFlushHook func()
@@ -113,6 +121,9 @@ func (o *Options) withDefaults() Options {
 	}
 	if r.L0StopTrigger <= r.L0CompactionTrigger {
 		r.L0StopTrigger = max(12, r.L0CompactionTrigger*3)
+	}
+	if r.MaxConcurrentCompactions <= 0 {
+		r.MaxConcurrentCompactions = 1
 	}
 	if r.LevelSizeBase <= 0 {
 		r.LevelSizeBase = 10 << 20

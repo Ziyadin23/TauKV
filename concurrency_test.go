@@ -86,7 +86,7 @@ func TestReadersDoNotBlockOnCompaction(t *testing.T) {
 	paused := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
-	opts.testCompactionHook = func() {
+	opts.testCompactionHook = func(*compaction) {
 		once.Do(func() {
 			close(paused)
 			<-release
