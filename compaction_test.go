@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -127,9 +128,35 @@ func checkModel(t testing.TB, db *DB, m model, keySpace int) {
 // compaction running, and checks that no key is ever lost or resurrected,
 // including across reopens.
 func TestCompactionModel(t *testing.T) {
+	for _, workers := range []int{1, 3} {
+		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) { testCompactionModel(t, workers) })
+	}
+}
+
+func testCompactionModel(t *testing.T, workers int) {
 	dir := t.TempDir()
 	opts := compactOpts()
+	opts.MaxConcurrentCompactions = workers
+	// Record how many compactions were seen running at once.
+	var cur atomic.Pointer[DB]
+	var maxRunning atomic.Int64
+	opts.testCompactionHook = func(*compaction) {
+		d := cur.Load()
+		d.mu.RLock()
+		n := int64(len(d.running))
+		for i, a := range d.running {
+			for _, b := range d.running[i+1:] {
+				if conflicts(a, b) {
+					t.Errorf("conflicting compactions of levels %d and %d run together", a.level, b.level)
+				}
+			}
+		}
+		d.mu.RUnlock()
+		for old := maxRunning.Load(); n > old && !maxRunning.CompareAndSwap(old, n); old = maxRunning.Load() {
+		}
+	}
 	db := openTest(t, dir, opts)
+	cur.Store(db)
 	m := model{}
 	r := rand.New(rand.NewPCG(21, 22))
 	totalCompactions := int64(0) // counters restart with every Open
@@ -170,6 +197,7 @@ func TestCompactionModel(t *testing.T) {
 			totalCompactions += db.Stats().Compactions
 			db.Close()
 			db = openTest(t, dir, opts)
+			cur.Store(db)
 			checkModel(t, db, m, keySpace)
 		}
 	}
@@ -184,7 +212,10 @@ func TestCompactionModel(t *testing.T) {
 		}
 	}
 	totalCompactions += st.Compactions
-	t.Logf("compactions=%d deepest level=L%d levels=%+v", totalCompactions, deepest, st.Levels)
+	t.Logf("compactions=%d max running together=%d deepest level=L%d levels=%+v", totalCompactions, maxRunning.Load(), deepest, st.Levels)
+	if workers > 1 && maxRunning.Load() < 2 {
+		t.Errorf("compactions never overlapped with %d workers", workers)
+	}
 	if totalCompactions == 0 || deepest < 2 {
 		t.Fatalf("expected compactions into L2 or deeper, got %d compactions, deepest L%d", totalCompactions, deepest)
 	}

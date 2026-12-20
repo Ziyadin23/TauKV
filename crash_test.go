@@ -99,6 +99,7 @@ func crashChild(dir string) {
 	mode, _ := strconv.Atoi(os.Getenv(envCrashSync))
 	opts := crashOptions(SyncMode(mode))
 	opts.MaxFrozenMemtables = 1 + int(seed%4) // several frozen memtables are common
+	opts.MaxConcurrentCompactions = 1 + int(seed/4%3)
 	db, err := Open(dir, opts)
 	if err != nil {
 		fmt.Printf("error open: %v\n", err)
