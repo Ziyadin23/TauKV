@@ -233,7 +233,11 @@ func TestWriteAmplification(t *testing.T) {
 		{"random overwrites (250k keys)", func(r *rand.Rand, i int) uint64 { return r.Uint64N(250_000) }},
 	}
 	for _, w := range workloads {
-		db, err := Open(t.TempDir(), &Options{Sync: SyncOff})
+		opts := &Options{Sync: SyncOff}
+		if v := os.Getenv("TAUKV_BENCH_COMPACTORS"); v != "" {
+			opts.MaxConcurrentCompactions, _ = strconv.Atoi(v)
+		}
+		db, err := Open(t.TempDir(), opts)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -278,6 +282,9 @@ func BenchmarkPutLatency(b *testing.B) {
 				opts := &Options{Sync: mode, SyncInterval: 100 * time.Millisecond}
 				if v := os.Getenv("TAUKV_BENCH_FROZEN"); v != "" {
 					opts.MaxFrozenMemtables, _ = strconv.Atoi(v)
+				}
+				if v := os.Getenv("TAUKV_BENCH_COMPACTORS"); v != "" {
+					opts.MaxConcurrentCompactions, _ = strconv.Atoi(v)
 				}
 				db := benchOpen(b, opts)
 				samples := make([][]int64, writers)
