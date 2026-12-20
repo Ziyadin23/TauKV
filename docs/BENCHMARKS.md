@@ -229,6 +229,7 @@ TMPDIR=~/.cache/taukv-bench go test -run '^$' -bench PutLatency -benchtime 60000
 | Directory of a new WAL synced on its first sync | max latency, 1 writer, `SyncOff` | 16.9 ms (12–2000) | 0.49 ms (0.36–2800) |
 | SSTable writeback started every 1 MiB | max latency, `SyncBatch`, 1 / 8 writers | 26.9 / 42.0 ms | 3.4 / 2.8 ms |
 | SSTable writeback started every 1 MiB | p99.9, `SyncBatch`, 8 writers | 572 µs | 238 µs |
+| 2 concurrent compactions instead of 1 (not the default) | write amp., random inserts / overwrites | 7.26–7.35 / 4.65 | 7.58–8.42 / 4.87–4.93 |
 
 - p50, p99 and p99.9 did not change with the frozen-memtable queue (about
   6 / 14 / 28 µs for one writer and 25 / 82 / 200–450 µs for eight): flush
@@ -242,6 +243,10 @@ TMPDIR=~/.cache/taukv-bench go test -run '^$' -bench PutLatency -benchtime 60000
   `BenchmarkPutRandomParallel/sync=always` or in redis-benchmark: the runs
   were bimodal on this machine and the differences reversed between batches.
   The 1.4× gap to Redis in section 2 is still open.
+- Concurrent compactions (`MaxConcurrentCompactions` 2 or 3) left p50, p99
+  and p99.9 unchanged at 8 writers. Multi-second stalls appeared in 2 of 13
+  runs with one compactor and in 0–1 of 13 with two, too few to call. The
+  default stays at one compactor.
 
 ## Reproducing
 

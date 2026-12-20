@@ -282,8 +282,9 @@ Each important decision is recorded with its alternatives in
 - `SCAN` cursors are kept in a server-side table of the 10,000 most recent; an
   older cursor returns an error.
 - Data blocks are neither compressed nor prefix-encoded.
-- Compaction runs one job at a time; sustained heavy writes can stall
-  briefly while L0 is full.
+- Sustained heavy random writes can stall writers while L0 is full: an
+  L0→L1 compaction rewrites all of L1. Compactions run one at a time by
+  default (`MaxConcurrentCompactions` allows more).
 - Keys are at most 64 KiB and values at most 64 MiB.
 - File locking (preventing two processes from opening one directory) is
   implemented on Unix only.

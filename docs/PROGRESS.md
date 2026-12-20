@@ -72,10 +72,15 @@
   started every 1 MiB (D29); `BenchmarkPutLatency` and
   `Stats.WriteStallTime`. The sequential-insert slowdown could not be
   reproduced.
+- Concurrent compactions (D30): `Options.MaxConcurrentCompactions` runs
+  compactions that touch no common file or key range at the same time. The
+  default stays 1: with random writes an L0→L1 compaction includes every L1
+  file, so it rarely runs beside another job, and extra workers raised write
+  amplification by 4–15% without a measurable latency gain.
 
 ## Next
-- Concurrent compactions (L0→L1 alongside deeper levels) to raise compaction
-  throughput, which now drives the remaining long write stalls.
+- Shorter L0→L1 compactions (split by key range, or compact within L0
+  first), which cause the remaining long write stalls.
 - Close the 1.4× gap to Redis for durable SETs (`-sync always`); background
   fsyncs were not shown to be the cause.
 
