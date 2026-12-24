@@ -40,6 +40,11 @@ func init() {
 		"decrby": {3, cmdDecrBy},
 
 		"incrbyfloat": {3, cmdIncrByFloat},
+		"append":      {3, cmdAppend},
+		"strlen":      {2, cmdStrlen},
+		"getrange":    {4, cmdGetRange},
+		"setrange":    {4, cmdSetRange},
+		"msetnx":      {-3, cmdMSetNX},
 		"del":         {-2, cmdDel},
 		"exists":      {-2, cmdExists},
 		"mget":        {-2, cmdMGet},
