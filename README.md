@@ -15,9 +15,9 @@ Redis client libraries can talk to it.
 - **Crash-safe.** Every on-disk structure carries a CRC32-C checksum. A
   crash-test harness SIGKILLs a writing process 1,000 times and checks that
   every acknowledged write survives and nothing corrupted is ever returned.
-- **Redis-compatible server** (`taukv-server`): `GET`, `SET`, `DEL`, `EXISTS`,
-  `MGET`, `MSET`, `SCAN` (in sorted order, with key ranges), `DBSIZE`, `INFO`,
-  `PING`, with pipelining and graceful shutdown.
+- **Redis-compatible server** (`taukv-server`): string commands including
+  atomic counters and conditional writes, `SCAN` (in sorted order, with key
+  ranges), pipelining and graceful shutdown. See [commands](#commands).
 
 ## Quick start
 
@@ -75,6 +75,25 @@ OK
 `SCAN` returns keys in sorted order. Besides `MATCH` and `COUNT` it accepts
 two TauKV extensions, `START key` and `END key`, that limit the scan to the
 range `[START, END)`. Cursors are numbers, so `redis-cli --scan` works too.
+
+## Commands
+
+| group | commands |
+|-------|----------|
+| read | `GET`, `MGET`, `EXISTS`, `STRLEN`, `GETRANGE` |
+| write | `SET key value [NX \| XX] [GET]`, `SETNX`, `GETSET`, `GETDEL`, `MSET`, `MSETNX`, `DEL`, `APPEND`, `SETRANGE` |
+| counters | `INCR`, `DECR`, `INCRBY`, `DECRBY`, `INCRBYFLOAT` |
+| keyspace and server | `SCAN`, `DBSIZE`, `SELECT`, `INFO`, `CONFIG GET`, `COMMAND`, `PING`, `ECHO`, `QUIT` |
+
+Replies and error messages follow Redis 7. Commands that read a value before
+writing it are atomic: concurrent `INCR`s or `APPEND`s on one key never lose
+an update. `INCRBYFLOAT` computes with the 64-bit mantissa that Redis uses on
+x86-64, so it prints the same digits. To compare the replies with a real Redis
+(its database is flushed):
+
+```sh
+TAUKV_REDIS_ADDR=127.0.0.1:6379 go test -run RedisCompat ./internal/server
+```
 
 ## Embedding
 
@@ -274,18 +293,24 @@ Each important decision is recorded with its alternatives in
 ## Known limitations
 
 - Single node, no replication; one database (`SELECT 0` only).
-- No expiry (`EX`/`PX`), conditional `SET` (`NX`/`XX`), or data types other
-  than strings; `SET` options return an error.
+- No expiry (`EXPIRE`, or the `EX`/`PX`/`EXAT`/`PXAT`/`KEEPTTL` options of
+  `SET`, which return an error), and no data types other than strings.
+- The atomicity of read-modify-write commands comes from locks in the server,
+  so it does not extend to programs using the engine directly. Such commands
+  on one key run one at a time, so with `-sync=always` a single hot counter
+  advances at most once per fsync.
+- `MGET` and `EXISTS` with several keys are not snapshots: they can see part
+  of a concurrent `MSET`.
 - No authentication or TLS; the server binds to localhost by default.
 - `DBSIZE` scans every key (O(n)); `DEL`/`EXISTS` counts are computed with a
-  lookup per key and are exact only without concurrent writers to those keys.
+  lookup per key.
 - `SCAN` cursors are kept in a server-side table of the 10,000 most recent; an
   older cursor returns an error.
 - Data blocks are neither compressed nor prefix-encoded.
 - Sustained heavy random writes can stall writers while L0 is full: an
   L0→L1 compaction rewrites all of L1. Compactions run one at a time by
   default (`MaxConcurrentCompactions` allows more).
-- Keys are at most 64 KiB and values at most 64 MiB.
+- Keys are at most 64 KiB and values at most 64 MiB (Redis allows 512 MiB).
 - File locking (preventing two processes from opening one directory) is
   implemented on Unix only.
 
