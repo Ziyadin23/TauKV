@@ -31,6 +31,9 @@ func init() {
 		"echo":    {2, cmdEcho},
 		"get":     {2, cmdGet},
 		"set":     {-3, cmdSet},
+		"setnx":   {3, cmdSetNX},
+		"getset":  {3, cmdGetSet},
+		"getdel":  {2, cmdGetDel},
 		"del":     {-2, cmdDel},
 		"exists":  {-2, cmdExists},
 		"mget":    {-2, cmdMGet},
@@ -102,19 +105,6 @@ func cmdGet(s *Server, w *resp.Writer, args [][]byte) {
 	default:
 		w.Bulk(v)
 	}
-}
-
-func cmdSet(s *Server, w *resp.Writer, args [][]byte) {
-	if len(args) != 3 {
-		// Expiry (EX/PX) and conditional (NX/XX) options are not supported.
-		w.Error("ERR syntax error (SET options are not supported)")
-		return
-	}
-	if err := s.put(args[1], args[2]); err != nil {
-		dbError(w, err)
-		return
-	}
-	w.SimpleString("OK")
 }
 
 // put writes one key without reading it.
