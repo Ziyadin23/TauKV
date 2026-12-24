@@ -36,7 +36,6 @@ type Server struct {
 	cfg     Config
 	started time.Time
 	cursors cursorTable
-	locks   *keyLocks
 
 	mu       sync.Mutex
 	ln       net.Listener
@@ -66,7 +65,6 @@ func New(db *taukv.DB, cfg Config) *Server {
 		started: time.Now(),
 		conns:   make(map[net.Conn]struct{}),
 		cursors: cursorTable{max: 10000},
-		locks:   newKeyLocks(),
 	}
 }
 
@@ -261,9 +259,7 @@ const (
 // the engine would reject ends the run too, so it fails alone.
 func (s *Server) execSetRun(w *resp.Writer, r *resp.Reader, first [][]byte) (next [][]byte, readErr error) {
 	var b taukv.Batch
-	var stripes stripeSet
 	b.Put(first[1], first[2])
-	s.locks.add(&stripes, first[1])
 	n, size := 1, len(first[1])+len(first[2])
 	for r.CommandBuffered() && n < maxSetRun && size < maxSetRunBytes {
 		args, err := r.ReadCommand()
@@ -282,13 +278,10 @@ func (s *Server) execSetRun(w *resp.Writer, r *resp.Reader, first [][]byte) (nex
 		}
 		s.totalCmds.Add(1)
 		b.Put(args[1], args[2])
-		s.locks.add(&stripes, args[1])
 		n++
 		size += opSize
 	}
-	s.locks.rlock(&stripes)
 	err := s.db.Write(&b)
-	s.locks.runlock(&stripes)
 	for i := 0; i < n; i++ {
 		if err != nil {
 			dbError(w, err)

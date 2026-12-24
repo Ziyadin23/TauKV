@@ -202,31 +202,6 @@ func TestConcurrentExclusiveCommands(t *testing.T) {
 	}
 }
 
-func TestStripeSet(t *testing.T) {
-	l := newKeyLocks()
-	var set stripeSet
-	want := map[*lockStripe]bool{}
-	for i := range 5000 {
-		k := []byte(strconv.Itoa(i % 3000))
-		l.add(&set, k)
-		want[&l.stripes[l.index(k)]] = true
-	}
-	last, n := -1, 0
-	l.each(&set, func(s *lockStripe) {
-		i := 0
-		for &l.stripes[i] != s {
-			i++
-		}
-		if i <= last || !want[s] {
-			t.Fatalf("stripe %d after %d", i, last)
-		}
-		last, n = i, n+1
-	})
-	if n != len(want) {
-		t.Fatalf("visited %d stripes, want %d", n, len(want))
-	}
-}
-
 // TestPipelinedReadModifyWrite mixes the new commands into pipelines with
 // runs of plain SETs.
 func TestPipelinedReadModifyWrite(t *testing.T) {

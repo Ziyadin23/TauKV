@@ -13,31 +13,31 @@ var (
 	errExpiry = errors.New("expiry options are not supported")
 )
 
+// getter is the read side of a database or of a transaction on it.
+type getter interface {
+	Get(key []byte) ([]byte, error)
+}
+
 // lookup returns the value of key and whether it exists.
-func (s *Server) lookup(key []byte) ([]byte, bool, error) {
-	v, err := s.db.Get(key)
+func lookup(g getter, key []byte) ([]byte, bool, error) {
+	v, err := g.Get(key)
 	if errors.Is(err, taukv.ErrNotFound) {
 		return nil, false, nil
 	}
 	return v, err == nil, err
 }
 
-// modify makes a read-modify-write of one key atomic: it holds the key's lock
-// while fn inspects the current value, adds writes to b and they commit. An
-// error from fn abandons the writes.
-func (s *Server) modify(key []byte, fn func(old []byte, found bool, b *taukv.Batch) error) error {
-	mu := s.locks.of(key)
-	mu.Lock()
-	defer mu.Unlock()
-	old, found, err := s.lookup(key)
-	if err != nil {
-		return err
-	}
-	var b taukv.Batch
-	if err := fn(old, found, &b); err != nil {
-		return err
-	}
-	return s.db.Write(&b)
+// modify makes a read-modify-write of one key atomic: fn inspects the current
+// value and writes through tx, inside one engine update (D34). An error from
+// fn abandons the writes.
+func (s *Server) modify(key []byte, fn func(old []byte, found bool, tx *taukv.Tx) error) error {
+	return s.db.Update(func(tx *taukv.Tx) error {
+		old, found, err := lookup(tx, key)
+		if err != nil {
+			return err
+		}
+		return fn(old, found, tx)
+	})
 }
 
 // replyValue writes v, or the null reply if the key did not exist.
@@ -92,12 +92,12 @@ func parseSetOptions(args [][]byte) (o setOptions, err error) {
 // setWithOptions writes value unless o forbids it. It returns the previous
 // value, whether there was one and whether value was written.
 func (s *Server) setWithOptions(key, value []byte, o setOptions) (old []byte, found, written bool, err error) {
-	err = s.modify(key, func(cur []byte, ok bool, b *taukv.Batch) error {
+	err = s.modify(key, func(cur []byte, ok bool, tx *taukv.Tx) error {
 		old, found = cur, ok
 		if (o.nx && ok) || (o.xx && !ok) {
 			return nil
 		}
-		b.Put(key, value)
+		tx.Put(key, value)
 		written = true
 		return nil
 	})
@@ -107,7 +107,7 @@ func (s *Server) setWithOptions(key, value []byte, o setOptions) (old []byte, fo
 // cmdSet implements SET key value [NX | XX] [GET].
 func cmdSet(s *Server, w *resp.Writer, args [][]byte) {
 	if len(args) == 3 {
-		if err := s.put(args[1], args[2]); err != nil {
+		if err := s.db.Put(args[1], args[2]); err != nil {
 			dbError(w, err)
 			return
 		}
@@ -153,10 +153,10 @@ func cmdGetSet(s *Server, w *resp.Writer, args [][]byte) {
 func cmdGetDel(s *Server, w *resp.Writer, args [][]byte) {
 	var old []byte
 	var found bool
-	err := s.modify(args[1], func(cur []byte, ok bool, b *taukv.Batch) error {
+	err := s.modify(args[1], func(cur []byte, ok bool, tx *taukv.Tx) error {
 		old, found = cur, ok
 		if ok {
-			b.Delete(args[1])
+			tx.Delete(args[1])
 		}
 		return nil
 	})

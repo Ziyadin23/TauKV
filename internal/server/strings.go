@@ -15,12 +15,12 @@ var (
 
 func cmdAppend(s *Server, w *resp.Writer, args [][]byte) {
 	var length int
-	err := s.modify(args[1], func(old []byte, _ bool, b *taukv.Batch) error {
+	err := s.modify(args[1], func(old []byte, _ bool, tx *taukv.Tx) error {
 		if len(args[2]) > taukv.MaxValueSize-len(old) {
 			return errTooLong
 		}
 		value := append(old, args[2]...) // old is our own copy
-		b.Put(args[1], value)
+		tx.Put(args[1], value)
 		length = len(value)
 		return nil
 	})
@@ -32,7 +32,7 @@ func cmdAppend(s *Server, w *resp.Writer, args [][]byte) {
 }
 
 func cmdStrlen(s *Server, w *resp.Writer, args [][]byte) {
-	v, _, err := s.lookup(args[1])
+	v, _, err := lookup(s.db, args[1])
 	if err != nil {
 		dbError(w, err)
 		return
@@ -53,7 +53,7 @@ func cmdGetRange(s *Server, w *resp.Writer, args [][]byte) {
 		dbError(w, err)
 		return
 	}
-	v, _, err := s.lookup(args[1])
+	v, _, err := lookup(s.db, args[1])
 	if err != nil {
 		dbError(w, err)
 		return
@@ -90,7 +90,7 @@ func cmdSetRange(s *Server, w *resp.Writer, args [][]byte) {
 	}
 	patch := args[3]
 	var length int
-	err = s.modify(args[1], func(old []byte, _ bool, b *taukv.Batch) error {
+	err = s.modify(args[1], func(old []byte, _ bool, tx *taukv.Tx) error {
 		length = len(old)
 		if len(patch) == 0 {
 			return nil // nothing is written, not even the padding
@@ -102,7 +102,7 @@ func cmdSetRange(s *Server, w *resp.Writer, args [][]byte) {
 		value := make([]byte, length)
 		copy(value, old)
 		copy(value[offset:], patch)
-		b.Put(args[1], value)
+		tx.Put(args[1], value)
 		return nil
 	})
 	if err != nil {
@@ -126,22 +126,18 @@ func cmdMSetNX(s *Server, w *resp.Writer, args [][]byte) {
 	w.Int(int64(boolInt(written)))
 }
 
-func (s *Server) msetNX(pairs [][]byte) (bool, error) {
-	var stripes stripeSet
-	for i := 0; i < len(pairs); i += 2 {
-		s.locks.add(&stripes, pairs[i])
-	}
-	s.locks.lock(&stripes)
-	defer s.locks.unlock(&stripes)
-
-	var b taukv.Batch
-	for i := 0; i < len(pairs); i += 2 {
-		_, found, err := s.lookup(pairs[i])
-		if found || err != nil {
-			return false, err
+func (s *Server) msetNX(pairs [][]byte) (written bool, err error) {
+	err = s.db.Update(func(tx *taukv.Tx) error {
+		for i := 0; i < len(pairs); i += 2 {
+			if _, found, err := lookup(tx, pairs[i]); found || err != nil {
+				return err
+			}
 		}
-		b.Put(pairs[i], pairs[i+1])
-	}
-	err := s.db.Write(&b)
-	return err == nil, err
+		for i := 0; i < len(pairs); i += 2 {
+			tx.Put(pairs[i], pairs[i+1])
+		}
+		written = true
+		return nil
+	})
+	return written && err == nil, err
 }

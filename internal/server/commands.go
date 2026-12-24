@@ -118,14 +118,6 @@ func cmdGet(s *Server, w *resp.Writer, args [][]byte) {
 	}
 }
 
-// put writes one key without reading it.
-func (s *Server) put(key, value []byte) error {
-	mu := s.locks.of(key)
-	mu.RLock()
-	defer mu.RUnlock()
-	return s.db.Put(key, value)
-}
-
 // countExisting returns how many of keys exist; duplicates count each time.
 func (s *Server) countExisting(keys [][]byte) (int64, error) {
 	var n int64
@@ -150,33 +142,22 @@ func cmdDel(s *Server, w *resp.Writer, args [][]byte) {
 }
 
 // del removes keys and returns how many of them existed.
-func (s *Server) del(keys [][]byte) (int64, error) {
-	var stripes stripeSet
-	for _, k := range keys {
-		s.locks.add(&stripes, k)
-	}
-	s.locks.lock(&stripes)
-	defer s.locks.unlock(&stripes)
-
-	var b taukv.Batch
-	var n int64
-	seen := map[string]bool{}
-	for _, k := range keys {
-		if seen[string(k)] {
-			continue
+func (s *Server) del(keys [][]byte) (n int64, err error) {
+	err = s.db.Update(func(tx *taukv.Tx) error {
+		for _, k := range keys {
+			// A repeated key is found only once: tx sees its own deletes.
+			_, found, err := lookup(tx, k)
+			if err != nil {
+				return err
+			}
+			if found {
+				tx.Delete(k)
+				n++
+			}
 		}
-		seen[string(k)] = true
-		_, err := s.db.Get(k)
-		if errors.Is(err, taukv.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return 0, err
-		}
-		b.Delete(k)
-		n++
-	}
-	return n, s.db.Write(&b)
+		return nil
+	})
+	return n, err
 }
 
 func cmdExists(s *Server, w *resp.Writer, args [][]byte) {
@@ -224,13 +205,9 @@ func cmdMSet(s *Server, w *resp.Writer, args [][]byte) {
 // mset writes the key-value pairs as one batch.
 func (s *Server) mset(pairs [][]byte) error {
 	var b taukv.Batch
-	var stripes stripeSet
 	for i := 0; i < len(pairs); i += 2 {
 		b.Put(pairs[i], pairs[i+1])
-		s.locks.add(&stripes, pairs[i])
 	}
-	s.locks.rlock(&stripes)
-	defer s.locks.runlock(&stripes)
 	return s.db.Write(&b)
 }
 
