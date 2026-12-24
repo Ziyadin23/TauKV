@@ -74,14 +74,15 @@ func pickerDB(levels [numLevels][]*fileMeta) *DB {
 
 func TestPickSkipsConflicts(t *testing.T) {
 	var levels [numLevels][]*fileMeta
-	levels[0] = []*fileMeta{fakeFile(1, 10, "a", "z"), fakeFile(2, 10, "a", "z")}
+	levels[0] = []*fileMeta{fakeFile(1, 10, "a", "z"), fakeFile(2, 10, "a", "z"), fakeFile(9, 10, "a", "z"), fakeFile(10, 10, "a", "z")}
 	levels[1] = []*fileMeta{fakeFile(3, 60, "a", "f"), fakeFile(4, 60, "g", "m"), fakeFile(5, 60, "n", "s")}
 	levels[2] = []*fileMeta{fakeFile(6, 500, "a", "c"), fakeFile(7, 500, "g", "k"), fakeFile(8, 500, "o", "q")}
 	db := pickerDB(levels)
 
-	// Nothing running: L0 goes first and takes every L0 file and L1 file.
+	// Nothing running: L0 has the highest score (2, against 1.8 and 1.5)
+	// and takes every L0 file and L1 file.
 	c := db.pickCompaction(db.current)
-	if c == nil || c.level != 0 || len(c.inputs[0]) != 2 || len(c.inputs[1]) != 3 {
+	if c == nil || c.level != 0 || len(c.inputs[0]) != 4 || len(c.inputs[1]) != 3 {
 		t.Fatalf("first pick = %+v", c)
 	}
 	db.running = []*compaction{c}
@@ -114,11 +115,14 @@ func TestPickSkipsConflicts(t *testing.T) {
 
 func TestPickReservesBlockedL0(t *testing.T) {
 	var levels [numLevels][]*fileMeta
-	levels[0] = []*fileMeta{fakeFile(1, 10, "a", "z"), fakeFile(2, 10, "a", "z")}
-	levels[1] = []*fileMeta{fakeFile(3, 600, "a", "f"), fakeFile(4, 600, "g", "m")}
-	levels[2] = []*fileMeta{fakeFile(5, 100, "a", "c")}
+	// L0 scores 3, L1 1.2: L0 ranks first.
+	for i := uint64(1); i <= 6; i++ {
+		levels[0] = append(levels[0], fakeFile(i, 10, "a", "z"))
+	}
+	levels[1] = []*fileMeta{fakeFile(7, 60, "a", "f"), fakeFile(8, 60, "g", "m")}
+	levels[2] = []*fileMeta{fakeFile(9, 100, "a", "c")}
 	db := pickerDB(levels)
-	// An L1 -> L2 compaction on file 3 is running (blocks L0 -> L1), and a
+	// An L1 -> L2 compaction on file 7 is running (blocks L0 -> L1), and a
 	// second L1 file is over budget: it must not start while L0 waits.
 	run := newCompaction(1, []*fileMeta{levels[1][0]}, []*fileMeta{levels[2][0]})
 	db.running = []*compaction{run}
@@ -130,8 +134,40 @@ func TestPickReservesBlockedL0(t *testing.T) {
 	// Without the L0 backlog the second L1 file is picked.
 	db.current = newVersion([numLevels][]*fileMeta{nil, levels[1], levels[2]})
 	got := db.pickCompaction(db.current)
-	if got == nil || got.level != 1 || got.inputs[0][0].num != 4 {
-		t.Fatalf("pick = %+v, want L1 file 4", got)
+	if got == nil || got.level != 1 || got.inputs[0][0].num != 8 {
+		t.Fatalf("pick = %+v, want L1 file 8", got)
+	}
+}
+
+// TestPickRanksL0ByScore checks that L0 does not take precedence over a
+// level that is further over its budget. If it did, sustained writes would
+// keep L0 at its trigger, L1 would never drain and every L0 -> L1 compaction
+// would rewrite an ever larger L1.
+func TestPickRanksL0ByScore(t *testing.T) {
+	l0 := func(n int) []*fileMeta {
+		var files []*fileMeta
+		for i := 1; i <= n; i++ {
+			files = append(files, fakeFile(uint64(i), 10, "a", "z"))
+		}
+		return files
+	}
+	var levels [numLevels][]*fileMeta
+	levels[1] = []*fileMeta{fakeFile(100, 150, "a", "f"), fakeFile(101, 150, "g", "m")} // score 3
+	for _, tc := range []struct {
+		files, want int
+	}{
+		{2, 1},  // score 1
+		{5, 1},  // score 2.5
+		{6, 1},  // score 3: the deeper level wins a tie
+		{7, 0},  // score 3.5
+		{12, 0}, // score 6
+	} {
+		levels[0] = l0(tc.files)
+		db := pickerDB(levels)
+		c := db.pickCompaction(db.current)
+		if c == nil || c.level != tc.want {
+			t.Errorf("%d L0 files: pick = %+v, want level %d", tc.files, c, tc.want)
+		}
 	}
 }
 
@@ -285,8 +321,9 @@ func twoJobs(t *testing.T) (db *DB, dir string, m model, c1, c2 *compaction, v *
 	}
 	flushAll(t, db)
 	settle(t, db)
-	// Overlapping "z" files in L0 for an independent L0 -> L1.
-	for round := 0; round < 3; round++ {
+	// Overlapping "z" files in L0 for an independent L0 -> L1, enough of
+	// them that L0 ranks among the two highest scores.
+	for round := 0; round < 12; round++ {
 		for i := 0; i < 400; i++ {
 			put(fmt.Sprintf("z-%05d", r.IntN(400)), 100000+round*1000+i)
 		}
@@ -302,6 +339,9 @@ func twoJobs(t *testing.T) (db *DB, dir string, m model, c1, c2 *compaction, v *
 	db.mu.Unlock()
 	if c1 == nil || c2 == nil {
 		t.Fatalf("expected two compactions, got %v and %v", c1, c2)
+	}
+	if c2.level == 0 {
+		c1, c2 = c2, c1 // the picker takes the highest score first
 	}
 	if c1.level != 0 || c2.level < 2 {
 		t.Fatalf("compactions are at levels %d and %d, want 0 and >= 2", c1.level, c2.level)

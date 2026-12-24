@@ -509,3 +509,45 @@ func TestOverlappingL0IsMerged(t *testing.T) {
 		t.Fatal("overlapping files were not rewritten")
 	}
 }
+
+// TestL1DrainsWhileL0StaysFull plays writers that outpace compaction: L0 is
+// back at its trigger or above every time a compaction is chosen. L1 must
+// still be compacted, or it grows without bound and every L0 -> L1 compaction
+// rewrites all of it.
+func TestL1DrainsWhileL0StaysFull(t *testing.T) {
+	opts := compactOpts()
+	opts.DisableCompaction = true // the test runs one compaction at a time
+	db := openTest(t, t.TempDir(), opts)
+	defer db.Close()
+	m := model{}
+	r := rand.New(rand.NewPCG(31, 32))
+	const keySpace = 20000
+	var largestL1 uint64
+	for round := 0; round < 200; round++ {
+		for db.Stats().Levels[0].Files < db.opts.L0CompactionTrigger {
+			for i := 0; i < 200; i++ {
+				k := fmt.Sprintf("key-%05d", r.IntN(keySpace))
+				v := fmt.Sprintf("v%d-%d-%s", round, i, pad)
+				if err := db.Put([]byte(k), []byte(v)); err != nil {
+					t.Fatal(err)
+				}
+				m[k] = v
+			}
+			flushAll(t, db)
+		}
+		db.mu.Lock()
+		c := db.startCompaction()
+		v := db.current
+		v.ref()
+		db.mu.Unlock()
+		finish(t, db, c, v)
+		largestL1 = max(largestL1, uint64(db.Stats().Levels[1].Bytes))
+	}
+	checkLevels(t, db)
+	checkModel(t, db, m, keySpace)
+	// An L0 compaction adds to L1 whatever L0 holds, so L1 may exceed its
+	// budget for a while, but not by more than a few times.
+	if limit := 5 * db.maxBytesForLevel(1); largestL1 > limit {
+		t.Fatalf("L1 reached %d bytes, want at most %d", largestL1, limit)
+	}
+}

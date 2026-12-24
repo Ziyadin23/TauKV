@@ -129,29 +129,25 @@ func (db *DB) conflictsRunning(c, reserved *compaction) bool {
 }
 
 // pickCompaction chooses the next compaction for version v that does not
-// conflict with those in progress, or returns nil. L0 is compacted when it
-// has too many files and no L0 compaction is running; if its compaction is
-// blocked by a running one, compactions that would conflict with it are not
-// started either, so that L0 is not starved. Otherwise the level that most
-// exceeds its size budget is compacted, one file at a time, round-robin by
-// key; when the next file of a level conflicts, later ones are tried, then
-// the next level. Requires db.mu.
+// conflict with those in progress, or returns nil.
+//
+// Every level that needs compaction has a score: for L0, its file count over
+// L0CompactionTrigger (only while no L0 compaction is running); for deeper
+// levels, their size over the budget. Levels are tried from the highest score
+// down (D31). A deeper level is compacted one file at a time, round-robin by
+// key; when the next file conflicts, later ones are tried. If the L0
+// compaction is blocked by a running one, lower-ranked compactions that would
+// conflict with it are not started either, so that L0 is not starved.
+// Requires db.mu.
 func (db *DB) pickCompaction(v *version) *compaction {
-	var reserved *compaction
-	if len(v.levels[0]) >= db.opts.L0CompactionTrigger && !db.l0Running() {
-		in0 := slices.Clone(v.levels[0])
-		smallest, largest := keyRange(in0)
-		c := newCompaction(0, in0, overlappingFiles(v.levels[1], smallest, largest))
-		if !db.conflictsRunning(c, nil) {
-			return c
-		}
-		reserved = c
-	}
 	type candidate struct {
 		level int
 		score float64
 	}
 	var cands []candidate
+	if n := len(v.levels[0]); n >= db.opts.L0CompactionTrigger && !db.l0Running() {
+		cands = append(cands, candidate{0, float64(n) / float64(db.opts.L0CompactionTrigger)})
+	}
 	for level := 1; level < numLevels-1; level++ {
 		score := float64(v.levelBytes(level)) / float64(db.maxBytesForLevel(level))
 		if score >= 1 {
@@ -168,7 +164,18 @@ func (db *DB) pickCompaction(v *version) *compaction {
 		}
 		return b.level - a.level
 	})
+	var reserved *compaction // the L0 compaction, if it is blocked
 	for _, cand := range cands {
+		if cand.level == 0 {
+			in0 := slices.Clone(v.levels[0])
+			smallest, largest := keyRange(in0)
+			c := newCompaction(0, in0, overlappingFiles(v.levels[1], smallest, largest))
+			if !db.conflictsRunning(c, nil) {
+				return c
+			}
+			reserved = c
+			continue
+		}
 		files := v.levels[cand.level]
 		start := 0
 		if ptr := db.compactPointer[cand.level]; ptr != nil {
