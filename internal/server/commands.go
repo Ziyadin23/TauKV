@@ -110,11 +110,19 @@ func cmdSet(s *Server, w *resp.Writer, args [][]byte) {
 		w.Error("ERR syntax error (SET options are not supported)")
 		return
 	}
-	if err := s.db.Put(args[1], args[2]); err != nil {
+	if err := s.put(args[1], args[2]); err != nil {
 		dbError(w, err)
 		return
 	}
 	w.SimpleString("OK")
+}
+
+// put writes one key without reading it.
+func (s *Server) put(key, value []byte) error {
+	mu := s.locks.of(key)
+	mu.RLock()
+	defer mu.RUnlock()
+	return s.db.Put(key, value)
 }
 
 // countExisting returns how many of keys exist; duplicates count each time.
@@ -132,10 +140,27 @@ func (s *Server) countExisting(keys [][]byte) (int64, error) {
 }
 
 func cmdDel(s *Server, w *resp.Writer, args [][]byte) {
+	n, err := s.del(args[1:])
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	w.Int(n)
+}
+
+// del removes keys and returns how many of them existed.
+func (s *Server) del(keys [][]byte) (int64, error) {
+	var stripes stripeSet
+	for _, k := range keys {
+		s.locks.add(&stripes, k)
+	}
+	s.locks.lock(&stripes)
+	defer s.locks.unlock(&stripes)
+
 	var b taukv.Batch
 	var n int64
 	seen := map[string]bool{}
-	for _, k := range args[1:] {
+	for _, k := range keys {
 		if seen[string(k)] {
 			continue
 		}
@@ -145,17 +170,12 @@ func cmdDel(s *Server, w *resp.Writer, args [][]byte) {
 			continue
 		}
 		if err != nil {
-			dbError(w, err)
-			return
+			return 0, err
 		}
 		b.Delete(k)
 		n++
 	}
-	if err := s.db.Write(&b); err != nil {
-		dbError(w, err)
-		return
-	}
-	w.Int(n)
+	return n, s.db.Write(&b)
 }
 
 func cmdExists(s *Server, w *resp.Writer, args [][]byte) {
@@ -193,15 +213,24 @@ func cmdMSet(s *Server, w *resp.Writer, args [][]byte) {
 		w.Error("ERR wrong number of arguments for 'mset' command")
 		return
 	}
-	var b taukv.Batch
-	for i := 1; i < len(args); i += 2 {
-		b.Put(args[i], args[i+1])
-	}
-	if err := s.db.Write(&b); err != nil {
+	if err := s.mset(args[1:]); err != nil {
 		dbError(w, err)
 		return
 	}
 	w.SimpleString("OK")
+}
+
+// mset writes the key-value pairs as one batch.
+func (s *Server) mset(pairs [][]byte) error {
+	var b taukv.Batch
+	var stripes stripeSet
+	for i := 0; i < len(pairs); i += 2 {
+		b.Put(pairs[i], pairs[i+1])
+		s.locks.add(&stripes, pairs[i])
+	}
+	s.locks.rlock(&stripes)
+	defer s.locks.runlock(&stripes)
+	return s.db.Write(&b)
 }
 
 // cmdDBSize counts keys with a full scan: an LSM tree does not know its
