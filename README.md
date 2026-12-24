@@ -87,7 +87,7 @@ range `[START, END)`. Cursors are numbers, so `redis-cli --scan` works too.
 
 Replies and error messages follow Redis 7. Commands that read a value before
 writing it are atomic: concurrent `INCR`s or `APPEND`s on one key never lose
-an update. `INCRBYFLOAT` computes with the 64-bit mantissa that Redis uses on
+an update, and with `-sync=always` they share fsyncs like other writes. `INCRBYFLOAT` computes with the 64-bit mantissa that Redis uses on
 x86-64, so it prints the same digits. To compare the replies with a real Redis
 (its database is flushed):
 
@@ -125,6 +125,18 @@ func main() {
 	b.Put([]byte("fruit:cherry"), []byte("dark red"))
 	b.Delete([]byte("fruit:apple"))
 	if err := db.Write(&b); err != nil {
+		log.Fatal(err)
+	}
+
+	// Update reads and writes atomically; no other write comes in between.
+	if err := db.Update(func(tx *taukv.Tx) error {
+		colour, err := tx.Get([]byte("fruit:banana"))
+		if err != nil {
+			return err
+		}
+		tx.Put([]byte("fruit:banana"), append(colour, ", ripe"...))
+		return nil
+	}); err != nil {
 		log.Fatal(err)
 	}
 
@@ -295,10 +307,8 @@ Each important decision is recorded with its alternatives in
 - Single node, no replication; one database (`SELECT 0` only).
 - No expiry (`EXPIRE`, or the `EX`/`PX`/`EXAT`/`PXAT`/`KEEPTTL` options of
   `SET`, which return an error), and no data types other than strings.
-- The atomicity of read-modify-write commands comes from locks in the server,
-  so it does not extend to programs using the engine directly. Such commands
-  on one key run one at a time, so with `-sync=always` a single hot counter
-  advances at most once per fsync.
+- `DB.Update`, which read-modify-write commands use, runs its function while
+  writes are held up, so one that reads from disk delays every writer.
 - `MGET` and `EXISTS` with several keys are not snapshots: they can see part
   of a concurrent `MSET`.
 - No authentication or TLS; the server binds to localhost by default.

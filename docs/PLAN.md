@@ -244,7 +244,9 @@ leftover `MANIFEST.tmp`).
   combines the batches queued behind it (up to 1 MiB) into one WAL record,
   appends it, fsyncs once if `SyncAlways`, applies it to the memtable,
   publishes the new `lastSeq`, then wakes the others and hands leadership to
-  the next queued writer (group commit).
+  the next queued writer (group commit). A queued write may also be a
+  function (`DB.Update`), which the leader calls in queue order to read and
+  produce writes (D34).
 * **Skip list**: single writer, many lock-free readers. Nodes are never removed or
   modified after insertion; links are `atomic.Pointer`s. Readers never lock.
 * **DB state** (`active memtable`, `frozen memtable`, `current version`) is
