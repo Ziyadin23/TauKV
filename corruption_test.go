@@ -25,6 +25,9 @@ func copyDir(t *testing.T, src string) string {
 			continue
 		}
 		in, err := os.Open(filepath.Join(src, e.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue // an obsolete file, deleted while we copied
+		}
 		if err != nil {
 			t.Fatal(err)
 		}

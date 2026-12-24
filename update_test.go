@@ -371,7 +371,8 @@ func TestConcurrentUpdate(t *testing.T) {
 
 			// Copying the files of the open database gives what a crash of
 			// the process would leave behind.
-			// Holding both keeps the log and the manifest still meanwhile.
+			// Holding both keeps the log and the manifest still meanwhile; only
+			// files they no longer need can go away.
 			db.writeMu.Lock()
 			db.manifestMu.Lock()
 			copied := copyDir(t, dir)
