@@ -2,6 +2,8 @@ package taukv
 
 import (
 	"encoding/binary"
+	"errors"
+	"fmt"
 
 	"github.com/Ziyadin23/TauKV/internal/base"
 )
@@ -97,6 +99,29 @@ func decodeBatch(data []byte, fn func(seq uint64, kind base.Kind, key, value []b
 		return 0, 0, base.Corruptf("batch: bad sequence number %d (count %d)", first, count)
 	}
 	p := data[batchHeaderLen:]
+	for i := uint32(0); i < count; i++ {
+		if len(p) == 0 {
+			return 0, 0, base.Corruptf("batch: %d of %d operations present", i, count)
+		}
+		kind, key, value, rest, err := decodeOp(p)
+		if err != nil {
+			return 0, 0, base.Corruptf("batch: %v in operation %d", err, i)
+		}
+		p = rest
+		if fn != nil {
+			fn(first+uint64(i), kind, key, value)
+		}
+	}
+	if len(p) != 0 {
+		return 0, 0, base.Corruptf("batch: %d trailing bytes", len(p))
+	}
+	return first, count, nil
+}
+
+// decodeOp decodes the operation at the start of p, which must not be empty,
+// and returns the bytes after it. The returned slices alias p.
+func decodeOp(p []byte) (kind base.Kind, key, value, rest []byte, err error) {
+	kind, p = base.Kind(p[0]), p[1:]
 	readBytes := func() ([]byte, bool) {
 		n, w := binary.Uvarint(p)
 		if w <= 0 || n > uint64(len(p)-w) {
@@ -106,32 +131,26 @@ func decodeBatch(data []byte, fn func(seq uint64, kind base.Kind, key, value []b
 		p = p[w+int(n):]
 		return b, true
 	}
-	for i := uint32(0); i < count; i++ {
-		if len(p) == 0 {
-			return 0, 0, base.Corruptf("batch: %d of %d operations present", i, count)
-		}
-		kind := base.Kind(p[0])
-		p = p[1:]
-		key, ok := readBytes()
-		if !ok {
-			return 0, 0, base.Corruptf("batch: bad key in operation %d", i)
-		}
-		var value []byte
-		switch kind {
-		case base.KindSet:
-			if value, ok = readBytes(); !ok {
-				return 0, 0, base.Corruptf("batch: bad value in operation %d", i)
-			}
-		case base.KindDelete:
-		default:
-			return 0, 0, base.Corruptf("batch: unknown kind %d in operation %d", kind, i)
-		}
-		if fn != nil {
-			fn(first+uint64(i), kind, key, value)
-		}
+	key, ok := readBytes()
+	if !ok {
+		return 0, nil, nil, nil, errors.New("bad key")
 	}
-	if len(p) != 0 {
-		return 0, 0, base.Corruptf("batch: %d trailing bytes", len(p))
+	switch kind {
+	case base.KindSet:
+		if value, ok = readBytes(); !ok {
+			return 0, nil, nil, nil, errors.New("bad value")
+		}
+	case base.KindDelete:
+	default:
+		return 0, nil, nil, nil, fmt.Errorf("unknown kind %d", kind)
 	}
-	return first, count, nil
+	return kind, key, value, p, nil
+}
+
+// ops returns the encoded operations, without the header.
+func (b *Batch) ops() []byte {
+	if len(b.data) == 0 {
+		return nil
+	}
+	return b.data[batchHeaderLen:]
 }

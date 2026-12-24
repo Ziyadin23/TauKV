@@ -109,15 +109,27 @@ func crashChild(dir string) {
 	ops := newOpStream(seed)
 	for i := 0; ; i++ {
 		op := ops.next(i)
-		var b Batch
-		for j, k := range op.keys {
-			if op.values[j] == nil {
-				b.Delete([]byte(k))
-			} else {
-				b.Put([]byte(k), op.values[j])
+		apply := func(w interface {
+			Put(key, value []byte)
+			Delete(key []byte)
+		}) {
+			for j, k := range op.keys {
+				if op.values[j] == nil {
+					w.Delete([]byte(k))
+				} else {
+					w.Put([]byte(k), op.values[j])
+				}
 			}
 		}
-		if err := db.Write(&b); err != nil {
+		// Every third operation goes through Update; the log is the same.
+		if i%3 == 0 {
+			err = db.Update(func(tx *Tx) error { apply(tx); return nil })
+		} else {
+			var b Batch
+			apply(&b)
+			err = db.Write(&b)
+		}
+		if err != nil {
 			fmt.Printf("error write: %v\n", err)
 			os.Exit(3)
 		}
