@@ -53,7 +53,8 @@ entries are stored under an *internal key*:
 
 ```
 internal key = user key || trailer
-trailer      = uint64 little-endian (seq << 8 | kind)   kind: 0 = delete (tombstone), 1 = set
+trailer      = uint64 little-endian (seq << 8 | kind)   kind: 0 = delete (tombstone), 1 = set,
+                                                             2 = set with expiry
 ```
 
 Internal keys sort by user key ascending, then by sequence number **descending**,
@@ -123,8 +124,11 @@ of being mistaken for a torn tail. One record holds one atomic batch:
 
 ```
 payload = seq uint64 | count uint32 | op * count
-op      = kind uint8 | uvarint keyLen | key | [uvarint valueLen | value]   (value only for set)
+op      = kind uint8 | uvarint keyLen | key | [uvarint valueLen | value]   (no value for delete)
 ```
+
+For set with expiry (D35), here and in SSTables, the value starts with the
+expiry time: unix milliseconds, `uint64` big-endian.
 
 Recovery reads records in order and stops cleanly at a **torn tail** of the newest
 WAL file:
@@ -302,10 +306,11 @@ which is an expected outcome of a crash during a write.
 
 `taukv-server` speaks RESP2 over TCP: `PING`, `GET`, `SET`, `DEL`, `EXISTS`,
 `MGET`, `MSET`, `DBSIZE`, `INFO`, `SCAN` (sorted, with `MATCH`/`COUNT` and TauKV
-`START`/`END` range options), plus the small set of commands `redis-cli` and
+`START`/`END` range options), the other string commands and the expiry commands
+(see the README for the full list), plus the small set of commands `redis-cli` and
 `redis-benchmark` issue at startup (`COMMAND`, `CONFIG GET`, `SELECT 0`, `QUIT`).
 Pipelined commands are executed in order and replies are flushed when the input
-buffer is drained. A run of consecutive pipelined `SET`s is committed as one
+buffer is drained. A run of consecutive pipelined `SET`s without options is committed as one
 batch (one WAL record, one fsync), like Redis's single fsync per event-loop
 iteration. The server has a connection limit and shuts down gracefully on
 SIGINT/SIGTERM (stop accepting, finish in-flight commands, close the DB).

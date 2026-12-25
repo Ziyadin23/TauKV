@@ -7,8 +7,8 @@ that speaks the Redis protocol (RESP2) so `redis-cli`, `redis-benchmark` and
 Redis client libraries can talk to it.
 
 - **Embeddable engine** (`import "github.com/Ziyadin23/TauKV"`): byte-string
-  keys and values, kept in sorted order, with point reads, atomic batches and
-  range scans over consistent snapshots.
+  keys and values, kept in sorted order, with point reads, atomic batches,
+  range scans over consistent snapshots and optional expiry times.
 - **Standard library only.** The skip list, write-ahead log, SSTable format,
   Bloom filter, LRU block cache, manifest, k-way merge and leveled compaction
   are all implemented here.
@@ -16,7 +16,7 @@ Redis client libraries can talk to it.
   crash-test harness SIGKILLs a writing process 1,000 times and checks that
   every acknowledged write survives and nothing corrupted is ever returned.
 - **Redis-compatible server** (`taukv-server`): string commands including
-  atomic counters and conditional writes, `SCAN` (in sorted order, with key
+  atomic counters and conditional writes, key expiry, `SCAN` (in sorted order, with key
   ranges), pipelining and graceful shutdown. See [commands](#commands).
 
 ## Quick start
@@ -81,7 +81,8 @@ range `[START, END)`. Cursors are numbers, so `redis-cli --scan` works too.
 | group | commands |
 |-------|----------|
 | read | `GET`, `MGET`, `EXISTS`, `STRLEN`, `GETRANGE` |
-| write | `SET key value [NX \| XX] [GET]`, `SETNX`, `GETSET`, `GETDEL`, `MSET`, `MSETNX`, `DEL`, `APPEND`, `SETRANGE` |
+| write | `SET key value [NX \| XX] [GET] [EX s \| PX ms \| EXAT time \| PXAT ms-time \| KEEPTTL]`, `SETEX`, `PSETEX`, `SETNX`, `GETSET`, `GETDEL`, `MSET`, `MSETNX`, `DEL`, `APPEND`, `SETRANGE` |
+| expiry | `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT` (each with `NX \| XX \| GT \| LT`), `TTL`, `PTTL`, `EXPIRETIME`, `PEXPIRETIME`, `PERSIST`, `GETEX` |
 | counters | `INCR`, `DECR`, `INCRBY`, `DECRBY`, `INCRBYFLOAT` |
 | keyspace and server | `SCAN`, `DBSIZE`, `SELECT`, `INFO`, `CONFIG GET`, `COMMAND`, `PING`, `ECHO`, `QUIT` |
 
@@ -94,6 +95,36 @@ x86-64, so it prints the same digits. To compare the replies with a real Redis
 ```sh
 TAUKV_REDIS_ADDR=127.0.0.1:6379 go test -run RedisCompat ./internal/server
 ```
+
+## Expiry
+
+A key can be given a time to live, with the same commands, replies and errors
+as in Redis. `INCR`, `APPEND`, `SETRANGE` and the other commands that change
+a value keep its expiry; `SET` (without `KEEPTTL`), `GETSET` and `MSET` clear
+it. In a Go program:
+
+```go
+err = db.PutWithExpiry(key, value, time.Now().Add(time.Hour))
+value, expireAt, err := db.GetWithExpiry(key) // zero expireAt: never expires
+```
+
+`Batch` and `Tx` have `PutWithExpiry` too. Where TauKV differs from Redis:
+
+- **No active expiry.** An expired key is invisible to every read at once, but
+  its bytes stay in memory and on disk until a compaction rewrites them. Data
+  that no compaction touches keeps its space. `DBSIZE` counts only live keys,
+  whereas Redis also counts expired keys it has not deleted yet.
+- **The clock is the machine's.** Expiry times are absolute wall-clock times
+  in unix milliseconds, as Redis persists them. If the clock is set forward,
+  keys expire early, and compaction may remove them for good. If it is set
+  back, an expired key that has not been compacted yet reappears.
+- **Changing only the expiry rewrites the value.** `EXPIRE`, `PERSIST` and
+  `GETEX` cost a write of the whole value.
+
+**Upgrading is one-way.** v0.3.0 opens databases written by v0.2.0, and writes
+the same data as long as no key is given an expiry. Once one is, v0.2.0 cannot
+read the database: it reports corruption, on opening it or on reading the
+affected keys.
 
 ## Embedding
 
@@ -219,7 +250,8 @@ All integers are little-endian; all checksums are CRC32-C.
 | `MANIFEST` | the live files of each level with their key ranges, the next file number, the oldest WAL still needed and the last sequence number, followed by a CRC; rewritten atomically (write temp file, fsync, rename, fsync directory) |
 
 Keys inside the engine are *internal keys*: the user key followed by 8 bytes
-holding `sequence << 8 | kind`, where kind is set or delete. The full byte-level
+holding `sequence << 8 | kind`, where kind is delete, set or set with expiry
+(the stored value then starts with the expiry time). The full byte-level
 specification is in [docs/PLAN.md](docs/PLAN.md).
 
 ## Crash safety
@@ -305,8 +337,12 @@ Each important decision is recorded with its alternatives in
 ## Known limitations
 
 - Single node, no replication; one database (`SELECT 0` only).
-- No expiry (`EXPIRE`, or the `EX`/`PX`/`EXAT`/`PXAT`/`KEEPTTL` options of
-  `SET`, which return an error), and no data types other than strings.
+- No data types other than strings.
+- Expired keys are only removed by compaction (see [expiry](#expiry)), and
+  `SCAN` and `DBSIZE` still step over them until then.
+- Pipelined `SET`s with options, `SETEX` among them, are committed one at a
+  time, not as one batch, so with `-sync=always` each costs a connection an
+  fsync.
 - `DB.Update`, which read-modify-write commands use, runs its function while
   writes are held up, so one that reads from disk delays every writer.
 - `MGET` and `EXISTS` with several keys are not snapshots: they can see part
