@@ -124,9 +124,9 @@ func checkModel(t testing.TB, db *DB, m model, keySpace int) {
 	}
 }
 
-// TestCompactionModel runs random puts, overwrites and deletes with
-// compaction running, and checks that no key is ever lost or resurrected,
-// including across reopens.
+// TestCompactionModel runs random puts, overwrites, expiring writes and
+// deletes with compaction running while the clock moves, and checks that no
+// key is ever lost or resurrected, including across reopens.
 func TestCompactionModel(t *testing.T) {
 	for _, workers := range []int{1, 3} {
 		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) { testCompactionModel(t, workers) })
@@ -137,6 +137,8 @@ func testCompactionModel(t *testing.T, workers int) {
 	dir := t.TempDir()
 	opts := compactOpts()
 	opts.MaxConcurrentCompactions = workers
+	clock := newTestClock()
+	clock.options(opts)
 	// Record how many compactions were seen running at once.
 	var cur atomic.Pointer[DB]
 	var maxRunning atomic.Int64
@@ -155,30 +157,55 @@ func testCompactionModel(t *testing.T, workers int) {
 		for old := maxRunning.Load(); n > old && !maxRunning.CompareAndSwap(old, n); old = maxRunning.Load() {
 		}
 	}
+	const keySpace = 2000
 	db := openTest(t, dir, opts)
 	cur.Store(db)
 	m := model{}
+	expiry := map[string]time.Time{} // of the keys in m that expire
+	check := func() {
+		t.Helper()
+		for k, at := range expiry {
+			if clock.now().After(at) {
+				delete(m, k)
+				delete(expiry, k)
+			}
+		}
+		checkModel(t, db, m, keySpace)
+		for k, at := range expiry {
+			checkExpiry(t, db, k, m[k], at)
+		}
+	}
 	r := rand.New(rand.NewPCG(21, 22))
 	totalCompactions := int64(0) // counters restart with every Open
-	const keySpace = 2000
 	ops := 60000
 	if testing.Short() {
 		ops = 20000
 	}
 	for i := 0; i < ops; i++ {
 		k := fmt.Sprintf("key-%05d", r.IntN(keySpace))
+		if r.IntN(20) == 0 {
+			clock.advance(int64(r.IntN(200)))
+		}
 		switch op := r.IntN(10); {
 		case op < 3:
 			if err := db.Delete([]byte(k)); err != nil {
 				t.Fatal(err)
 			}
 			delete(m, k)
+			delete(expiry, k)
+		case op < 6:
+			v := fmt.Sprintf("e%d-%s", i, bytes.Repeat([]byte("x"), r.IntN(60)))
+			// Lifetimes from already over to longer than the test.
+			at := clock.in(int64(r.IntN(1<<r.IntN(24))) - 4)
+			putExpiring(t, db, k, v, at)
+			m[k], expiry[k] = v, at
 		case op < 9:
 			v := fmt.Sprintf("v%d-%s", i, bytes.Repeat([]byte("x"), r.IntN(60)))
 			if err := db.Put([]byte(k), []byte(v)); err != nil {
 				t.Fatal(err)
 			}
 			m[k] = v
+			delete(expiry, k)
 		default:
 			var b Batch
 			for j := 0; j < 5; j++ {
@@ -186,23 +213,24 @@ func testCompactionModel(t *testing.T, workers int) {
 				bv := fmt.Sprintf("b%d-%d", i, j)
 				b.Put([]byte(bk), []byte(bv))
 				m[bk] = bv
+				delete(expiry, bk)
 			}
 			if err := db.Write(&b); err != nil {
 				t.Fatal(err)
 			}
 		}
 		if i%(ops/4) == ops/4-1 {
-			checkModel(t, db, m, keySpace)
+			check()
 			checkLevels(t, db)
 			totalCompactions += db.Stats().Compactions
 			db.Close()
 			db = openTest(t, dir, opts)
 			cur.Store(db)
-			checkModel(t, db, m, keySpace)
+			check()
 		}
 	}
 	waitForCompactions(t, db)
-	checkModel(t, db, m, keySpace)
+	check()
 	checkLevels(t, db)
 	st := db.Stats()
 	deepest := 0

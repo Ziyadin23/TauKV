@@ -489,10 +489,18 @@ func (db *DB) makeRoomForWrite() error {
 }
 
 // Get returns the value for key, or ErrNotFound. The returned slice is a copy
-// owned by the caller.
+// owned by the caller. A key that has expired is not found.
 func (db *DB) Get(key []byte) ([]byte, error) {
+	now := clock{db: db}
+	value, _, err := db.get(key, &now)
+	return value, err
+}
+
+// get returns a copy of the value of key and its expiry time, zero for none,
+// as of now.
+func (db *DB) get(key []byte, now *clock) ([]byte, int64, error) {
 	if db.closed.Load() {
-		return nil, ErrClosed
+		return nil, 0, ErrClosed
 	}
 	if h := db.opts.testBeforeReadState; h != nil {
 		h()
@@ -517,13 +525,17 @@ func (db *DB) Get(key []byte) ([]byte, error) {
 	if !found {
 		var err error
 		if value, kind, found, err = v.get(key, seq); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
-	if !found || kind == base.KindDelete {
-		return nil, ErrNotFound
+	if !found {
+		return nil, 0, ErrNotFound
 	}
-	return slices.Clone(value), nil
+	value, expireAt, err := resolve(kind, value, now)
+	if err != nil {
+		return nil, 0, err
+	}
+	return slices.Clone(value), expireAt, nil
 }
 
 // closeTables closes the readers of every table in the current version

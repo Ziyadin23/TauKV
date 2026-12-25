@@ -72,6 +72,9 @@ type Options struct {
 	// benchmarks). Flushes still happen.
 	DisableCompaction bool
 
+	// testNow, if set, replaces the clock that expiry times are compared
+	// with.
+	testNow func() time.Time
 	// testCompactionHook, if set, is called by a compaction worker for every
 	// entry it merges, with the compaction it works on. Tests use it to hold
 	// a compaction in progress.

@@ -22,6 +22,7 @@ type Iterator struct {
 	merged  *iterator.Merging
 	v       *version
 	seq     uint64
+	now     clock // fixed when the iterator is made
 	start   []byte
 	end     []byte
 	started bool
@@ -33,8 +34,9 @@ type Iterator struct {
 
 // Scan returns an iterator over keys in [start, end) in ascending order. A
 // nil start begins at the first key; a nil end runs to the last key. The
-// iterator sees the database as of the call to Scan; later writes are not
-// visible. It must be closed.
+// iterator sees the database as of the call to Scan: later writes are not
+// visible, and it skips the keys that had expired by then, not those that
+// expire afterwards. It must be closed.
 func (db *DB) Scan(start, end []byte) *Iterator {
 	if db.closed.Load() {
 		return &Iterator{err: ErrClosed, closed: true}
@@ -73,7 +75,10 @@ func (db *DB) Scan(start, end []byte) *Iterator {
 			iters = append(iters, &levelIter{files: files})
 		}
 	}
+	now := clock{db: db}
+	now.millis()
 	return &Iterator{
+		now:    now,
 		merged: iterator.NewMerging(iters...),
 		v:      v,
 		seq:    seq,
@@ -112,11 +117,16 @@ func (it *Iterator) Next() bool {
 		}
 		// This is the newest visible version of ukey.
 		it.key = append(it.key[:0], ukey...)
-		if kind == base.KindDelete {
+		value, _, err := resolve(kind, m.Value(), &it.now)
+		if err == ErrNotFound { // deleted or expired
 			it.skipVersions(it.key)
 			continue
 		}
-		it.value = m.Value()
+		if err != nil {
+			it.err = err
+			return false
+		}
+		it.value = value
 		return true
 	}
 	if err := m.Err(); err != nil {

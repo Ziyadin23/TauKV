@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/Ziyadin23/TauKV/internal/base"
 )
@@ -17,7 +18,8 @@ const batchHeaderLen = 12
 //	seq uint64 | count uint32 | op*
 //	op = kind uint8 | uvarint keyLen | key | [uvarint valueLen | value]
 //
-// The value is present only for KindSet. The zero Batch is ready to use.
+// The value is absent for KindDelete. For KindSetWithExpiry it starts with
+// the expiry time (base.AppendExpiry). The zero Batch is ready to use.
 type Batch struct {
 	data  []byte
 	count uint32
@@ -30,8 +32,19 @@ func (b *Batch) grow() {
 	}
 }
 
-// Put adds a write of value under key.
-func (b *Batch) Put(key, value []byte) {
+// Put adds a write of value under key. The key does not expire.
+func (b *Batch) Put(key, value []byte) { b.put(key, value, 0) }
+
+// PutWithExpiry adds a write of value under key that expires at expireAt,
+// which is kept to the millisecond. The key is absent once the clock has
+// passed that millisecond, so a time in the past makes it absent at once. The
+// zero time means no expiry, as Put.
+func (b *Batch) PutWithExpiry(key, value []byte, expireAt time.Time) {
+	b.put(key, value, expiryMillis(expireAt))
+}
+
+// put adds a write; expireAt is zero for none.
+func (b *Batch) put(key, value []byte, expireAt int64) {
 	if b.err == nil {
 		b.err = checkKey(key)
 	}
@@ -39,10 +52,17 @@ func (b *Batch) Put(key, value []byte) {
 		b.err = ErrValueTooLarge
 	}
 	b.grow()
-	b.data = append(b.data, byte(base.KindSet))
+	kind, n := base.KindSet, len(value)
+	if expireAt != 0 {
+		kind, n = base.KindSetWithExpiry, n+base.ExpiryLen
+	}
+	b.data = append(b.data, byte(kind))
 	b.data = binary.AppendUvarint(b.data, uint64(len(key)))
 	b.data = append(b.data, key...)
-	b.data = binary.AppendUvarint(b.data, uint64(len(value)))
+	b.data = binary.AppendUvarint(b.data, uint64(n))
+	if expireAt != 0 {
+		b.data = base.AppendExpiry(b.data, expireAt)
+	}
 	b.data = append(b.data, value...)
 	b.count++
 }
@@ -139,6 +159,10 @@ func decodeOp(p []byte) (kind base.Kind, key, value, rest []byte, err error) {
 	case base.KindSet:
 		if value, ok = readBytes(); !ok {
 			return 0, nil, nil, nil, errors.New("bad value")
+		}
+	case base.KindSetWithExpiry:
+		if value, ok = readBytes(); !ok || len(value) < base.ExpiryLen {
+			return 0, nil, nil, nil, errors.New("bad expiring value")
 		}
 	case base.KindDelete:
 	default:

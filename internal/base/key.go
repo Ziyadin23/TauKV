@@ -9,7 +9,8 @@ import (
 	"fmt"
 )
 
-// Kind is the type of an entry: a value or a deletion tombstone.
+// Kind is the type of an entry: a value, with or without an expiry time, or
+// a deletion tombstone.
 type Kind uint8
 
 const (
@@ -19,7 +20,30 @@ const (
 	KindDelete Kind = 0
 	// KindSet marks a regular value.
 	KindSet Kind = 1
+	// KindSetWithExpiry marks a value that expires. The stored value is the
+	// expiry time, see AppendExpiry, followed by the value itself.
+	KindSetWithExpiry Kind = 2
+
+	maxKind = KindSetWithExpiry
 )
+
+// ExpiryLen is the length of the expiry time that starts the stored value of
+// a KindSetWithExpiry entry: unix milliseconds, big-endian.
+const ExpiryLen = 8
+
+// AppendExpiry appends the expiry time to dst.
+func AppendExpiry(dst []byte, expireAt int64) []byte {
+	return binary.BigEndian.AppendUint64(dst, uint64(expireAt))
+}
+
+// SplitExpiry splits the stored value of a KindSetWithExpiry entry into its
+// expiry time and the value. ok is false if stored is too short.
+func SplitExpiry(stored []byte) (expireAt int64, value []byte, ok bool) {
+	if len(stored) < ExpiryLen {
+		return 0, nil, false
+	}
+	return int64(binary.BigEndian.Uint64(stored)), stored[ExpiryLen:], true
+}
 
 // TrailerLen is the number of bytes appended to a user key to form an
 // internal key.
@@ -61,7 +85,7 @@ func ValidInternalKey(ikey []byte) bool {
 		return false
 	}
 	_, k := DecodeTrailer(ikey)
-	return k == KindSet || k == KindDelete
+	return k <= maxKind
 }
 
 // CompareInternal orders internal keys by user key ascending and then by
@@ -82,7 +106,9 @@ func CompareInternal(a, b []byte) int {
 }
 
 // SearchKey returns the internal key that sorts before every entry of ukey
-// visible at snapshot seq. Seeking to it finds the newest visible version.
+// visible at snapshot seq. Seeking to it finds the newest visible version. It
+// carries the highest kind, so that it does not sort after an entry written
+// at seq itself.
 func SearchKey(ukey []byte, seq uint64) []byte {
-	return MakeInternalKey(make([]byte, 0, len(ukey)+TrailerLen), ukey, seq, KindSet)
+	return MakeInternalKey(make([]byte, 0, len(ukey)+TrailerLen), ukey, seq, maxKind)
 }

@@ -48,3 +48,20 @@ func TestCorruptf(t *testing.T) {
 		t.Fatal("must wrap ErrCorruption")
 	}
 }
+
+// TestSearchKeyKinds checks that a search finds an entry of every kind
+// written at the snapshot's own sequence number.
+func TestSearchKeyKinds(t *testing.T) {
+	for _, kind := range []Kind{KindDelete, KindSet, KindSetWithExpiry} {
+		ikey := MakeInternalKey(nil, []byte("k"), 7, kind)
+		if !ValidInternalKey(ikey) {
+			t.Errorf("kind %d is not valid", kind)
+		}
+		if CompareInternal(SearchKey([]byte("k"), 7), ikey) > 0 {
+			t.Errorf("a search at sequence 7 skips kind %d", kind)
+		}
+		if CompareInternal(SearchKey([]byte("k"), 6), ikey) <= 0 {
+			t.Errorf("a search at sequence 6 sees kind %d written at 7", kind)
+		}
+	}
+}

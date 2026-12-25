@@ -53,10 +53,27 @@ func crashOptions(mode SyncMode) *Options {
 }
 
 // crashOp is one operation of the deterministic stream: a put, a delete or a
-// multi-key batch. A nil value means delete.
+// multi-key batch. A nil value means delete. Some puts expire: at a time
+// that has long passed, or at one far in the future, so that what the
+// database must hold does not depend on when it is looked at.
 type crashOp struct {
 	keys   []string
 	values [][]byte
+	expiry []time.Time // zero for none
+}
+
+// crashFar is the base of the expiry times that never come in a test run.
+const crashFar = int64(1) << 50
+
+// crashExpiry returns the expiry time a surviving value must have: values
+// starting with "exp" record the operation that set it.
+func crashExpiry(value string) time.Time {
+	rest, ok := strings.CutPrefix(value, "exp")
+	if !ok {
+		return time.Time{}
+	}
+	i, _ := strconv.ParseInt(rest[:strings.IndexByte(rest, '.')], 10, 64)
+	return time.UnixMilli(crashFar + i)
 }
 
 type opStream struct{ r *rand.Rand }
@@ -75,8 +92,17 @@ func (s *opStream) next(i int) crashOp {
 		op.keys = append(op.keys, fmt.Sprintf("key-%04d", s.r.IntN(crashKeys)))
 		if s.r.IntN(5) == 0 {
 			op.values = append(op.values, nil)
+			op.expiry = append(op.expiry, time.Time{})
 		} else {
-			v := fmt.Appendf(nil, "op%d.%d|", i, j)
+			prefix, at := "op", time.Time{}
+			switch s.r.IntN(10) {
+			case 0:
+				prefix, at = "exp", time.UnixMilli(crashFar+int64(i))
+			case 1:
+				prefix, at = "gone", time.UnixMilli(1+int64(i))
+			}
+			op.expiry = append(op.expiry, at)
+			v := fmt.Appendf(nil, "%s%d.%d|", prefix, i, j)
 			v = append(v, bytes.Repeat([]byte{byte('a' + i%26)}, s.r.IntN(200))...)
 			op.values = append(op.values, v)
 		}
@@ -86,7 +112,7 @@ func (s *opStream) next(i int) crashOp {
 
 func (op crashOp) apply(m model) {
 	for i, k := range op.keys {
-		if op.values[i] == nil {
+		if v := op.values[i]; v == nil || bytes.HasPrefix(v, []byte("gone")) {
 			delete(m, k)
 		} else {
 			m[k] = string(op.values[i])
@@ -111,13 +137,14 @@ func crashChild(dir string) {
 		op := ops.next(i)
 		apply := func(w interface {
 			Put(key, value []byte)
+			PutWithExpiry(key, value []byte, expireAt time.Time)
 			Delete(key []byte)
 		}) {
 			for j, k := range op.keys {
 				if op.values[j] == nil {
 					w.Delete([]byte(k))
 				} else {
-					w.Put([]byte(k), op.values[j])
+					w.PutWithExpiry([]byte(k), op.values[j], op.expiry[j])
 				}
 			}
 		}
@@ -249,6 +276,11 @@ func TestCrashRecovery(t *testing.T) {
 			}
 		}
 		maxTables = max(maxTables, len(tableFiles(t, dir)))
+		for k, v := range got {
+			if _, at, err := db.GetWithExpiry([]byte(k)); err != nil || !at.Equal(crashExpiry(v)) {
+				t.Fatalf("cycle %d (seed %d): %s = %.20q expires %v, %v; want %v", c, seed, k, v, at, err, crashExpiry(v))
+			}
+		}
 		db.Close()
 
 		if !maps.Equal(got, m) {

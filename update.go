@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"runtime/debug"
 	"slices"
+	"time"
 
 	"github.com/Ziyadin23/TauKV/internal/base"
 )
@@ -13,8 +14,10 @@ import (
 // only until that function returns.
 type Tx struct {
 	db *DB
-	b  Batch   // the writes of this Tx
-	w  overlay // index of b, built when the Tx reads
+	// now is the time the Tx reads at, fixed when it is first needed.
+	now clock
+	b   Batch   // the writes of this Tx
+	w   overlay // index of b, built when the Tx reads
 	// The writes ahead of this Tx in its group: they are not in the memtable
 	// yet. pending indexes them and is shared by the group's updates.
 	earlier []byte
@@ -47,30 +50,53 @@ func (db *DB) Update(fn func(tx *Tx) error) error {
 // Get returns the value for key, or ErrNotFound, as DB.Get does. It sees the
 // writes of the Tx itself and every write ahead of it.
 func (tx *Tx) Get(key []byte) ([]byte, error) {
-	v, ok := tx.w.get(tx.b.ops(), key)
-	if !ok && tx.pending != nil {
-		v, ok = tx.pending.get(tx.earlier, key)
-	}
-	switch {
-	case !ok:
-		return tx.db.Get(key)
-	case v.deleted:
-		return nil, ErrNotFound
-	}
-	return slices.Clone(v.value), nil
+	v, _, err := tx.get(key)
+	return v, err
 }
+
+// GetWithExpiry is Get, and also returns the time at which key expires, or
+// the zero time if it does not.
+func (tx *Tx) GetWithExpiry(key []byte) (value []byte, expireAt time.Time, err error) {
+	value, ms, err := tx.get(key)
+	return value, expiryTime(ms), err
+}
+
+func (tx *Tx) get(key []byte) ([]byte, int64, error) {
+	e, ok := tx.w.get(tx.b.ops(), key)
+	if !ok && tx.pending != nil {
+		e, ok = tx.pending.get(tx.earlier, key)
+	}
+	if !ok {
+		return tx.db.get(key, &tx.now)
+	}
+	value, expireAt, err := resolve(e.kind, e.value, &tx.now)
+	if err != nil {
+		return nil, 0, err
+	}
+	return slices.Clone(value), expireAt, nil
+}
+
+// Now returns the time at which the Tx sees the database: keys that expired
+// before it are absent. It does not change while the function runs.
+func (tx *Tx) Now() time.Time { return time.UnixMilli(tx.now.millis()) }
 
 // Put sets the value for key. A key or value over the size limits fails the
 // whole Update.
 func (tx *Tx) Put(key, value []byte) { tx.b.Put(key, value) }
+
+// PutWithExpiry is Put with a time at which the key expires, as
+// Batch.PutWithExpiry.
+func (tx *Tx) PutWithExpiry(key, value []byte, expireAt time.Time) {
+	tx.b.PutWithExpiry(key, value, expireAt)
+}
 
 // Delete removes key. Deleting a missing key is not an error.
 func (tx *Tx) Delete(key []byte) { tx.b.Delete(key) }
 
 // overlayEntry is the newest write to a key among encoded operations.
 type overlayEntry struct {
-	value   []byte
-	deleted bool
+	value []byte // as stored, see base.Kind
+	kind  base.Kind
 }
 
 // overlay indexes encoded batch operations by key. It is filled on demand, so
@@ -90,7 +116,7 @@ func (o *overlay) get(ops, key []byte) (overlayEntry, bool) {
 		if o.m == nil {
 			o.m = make(map[string]overlayEntry)
 		}
-		o.m[string(k)] = overlayEntry{value, kind == base.KindDelete}
+		o.m[string(k)] = overlayEntry{value, kind}
 		o.done = len(ops) - len(rest)
 	}
 	e, ok := o.m[string(key)]
@@ -117,7 +143,7 @@ func (p *updatePanic) Unwrap() error {
 // if there are none because it failed. earlier holds the operations ahead of
 // it in the group. Requires writeMu.
 func (db *DB) runUpdate(w *pendingWrite, pending *overlay, earlier []byte) (b *Batch) {
-	tx := &Tx{db: db, pending: pending, earlier: earlier}
+	tx := &Tx{db: db, now: clock{db: db}, pending: pending, earlier: earlier}
 	defer func() {
 		// A panic must not leave the queue without a leader.
 		if p := recover(); p != nil {
