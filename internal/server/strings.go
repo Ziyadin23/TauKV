@@ -15,12 +15,12 @@ var (
 
 func cmdAppend(s *Server, w *resp.Writer, args [][]byte) {
 	var length int
-	err := s.modify(args[1], func(old []byte, _ bool, tx *taukv.Tx) error {
-		if len(args[2]) > taukv.MaxValueSize-len(old) {
+	err := s.modify(args[1], func(cur current, tx *taukv.Tx) error {
+		if len(args[2]) > taukv.MaxValueSize-len(cur.value) {
 			return errTooLong
 		}
-		value := append(old, args[2]...) // old is our own copy
-		tx.Put(args[1], value)
+		value := append(cur.value, args[2]...) // cur.value is our own copy
+		tx.PutWithExpiry(args[1], value, cur.expireAt)
 		length = len(value)
 		return nil
 	})
@@ -90,8 +90,8 @@ func cmdSetRange(s *Server, w *resp.Writer, args [][]byte) {
 	}
 	patch := args[3]
 	var length int
-	err = s.modify(args[1], func(old []byte, _ bool, tx *taukv.Tx) error {
-		length = len(old)
+	err = s.modify(args[1], func(cur current, tx *taukv.Tx) error {
+		length = len(cur.value)
 		if len(patch) == 0 {
 			return nil // nothing is written, not even the padding
 		}
@@ -100,9 +100,9 @@ func cmdSetRange(s *Server, w *resp.Writer, args [][]byte) {
 		}
 		length = max(length, int(offset)+len(patch))
 		value := make([]byte, length)
-		copy(value, old)
+		copy(value, cur.value)
 		copy(value[offset:], patch)
-		tx.Put(args[1], value)
+		tx.PutWithExpiry(args[1], value, cur.expireAt)
 		return nil
 	})
 	if err != nil {

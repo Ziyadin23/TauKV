@@ -106,7 +106,7 @@ func TestBasicCommands(t *testing.T) {
 		{[]string{"GET", "a"}, "(nil)"},
 		{[]string{"SELECT", "0"}, "OK"},
 		{[]string{"SELECT", "1"}, "ERR(ERR DB index is out of range (TauKV has a single database))"},
-		{[]string{"SET", "k", "v", "EX", "10"}, "ERR(ERR expiry options are not supported)"},
+		{[]string{"SET", "k", "v", "EX", "0"}, "ERR(ERR invalid expire time in 'set' command)"},
 		{[]string{"MSET", "a"}, "ERR(ERR wrong number of arguments for 'mset' command)"},
 		{[]string{"MSET", "a", "1", "b"}, "ERR(ERR wrong number of arguments for 'mset' command)"},
 		{[]string{"GET"}, "ERR(ERR wrong number of arguments for 'get' command)"},
@@ -378,8 +378,8 @@ func TestPipelinedSetRuns(t *testing.T) {
 		if i%50 == 49 {
 			buf = resp.AppendCommand(buf, "DEL", k)
 			want = append(want, "1")
-			buf = resp.AppendCommand(buf, "SET", "x", "y", "EX", "1") // an invalid SET ends a run too
-			want = append(want, "ERR(ERR expiry options are not supported)")
+			buf = resp.AppendCommand(buf, "SET", "x", "y", "EX", "0") // an invalid SET ends a run too
+			want = append(want, "ERR(ERR invalid expire time in 'set' command)")
 		}
 	}
 	buf = resp.AppendCommand(buf, "SET", "last", "v")

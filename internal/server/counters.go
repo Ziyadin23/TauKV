@@ -41,11 +41,11 @@ func parseInt(b []byte) (int64, error) {
 // zero, and replies with the result.
 func (s *Server) incrBy(w *resp.Writer, key []byte, delta int64) {
 	var sum int64
-	err := s.modify(key, func(old []byte, found bool, tx *taukv.Tx) error {
+	err := s.modify(key, func(cur current, tx *taukv.Tx) error {
 		var n int64
-		if found {
+		if cur.found {
 			var err error
-			if n, err = parseInt(old); err != nil {
+			if n, err = parseInt(cur.value); err != nil {
 				return err
 			}
 		}
@@ -53,7 +53,7 @@ func (s *Server) incrBy(w *resp.Writer, key []byte, delta int64) {
 			return errOverflow
 		}
 		sum = n + delta
-		tx.Put(key, strconv.AppendInt(nil, sum, 10))
+		tx.PutWithExpiry(key, strconv.AppendInt(nil, sum, 10), cur.expireAt)
 		return nil
 	})
 	if err != nil {
@@ -154,11 +154,11 @@ func cmdIncrByFloat(s *Server, w *resp.Writer, args [][]byte) {
 		return
 	}
 	var result []byte
-	err = s.modify(args[1], func(old []byte, found bool, tx *taukv.Tx) error {
+	err = s.modify(args[1], func(cur current, tx *taukv.Tx) error {
 		value := new(big.Float)
 		var err error
-		if found {
-			if value, err = parseFloat(old); err != nil {
+		if cur.found {
+			if value, err = parseFloat(cur.value); err != nil {
 				return err
 			}
 		}
@@ -170,7 +170,7 @@ func cmdIncrByFloat(s *Server, w *resp.Writer, args [][]byte) {
 			return errNaNOrInf
 		}
 		result = []byte(formatFloat(sum))
-		tx.Put(args[1], result)
+		tx.PutWithExpiry(args[1], result, cur.expireAt)
 		return nil
 	})
 	if err != nil {

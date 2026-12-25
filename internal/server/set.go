@@ -3,15 +3,13 @@ package server
 import (
 	"errors"
 	"strings"
+	"time"
 
 	taukv "github.com/Ziyadin23/TauKV"
 	"github.com/Ziyadin23/TauKV/internal/resp"
 )
 
-var (
-	errSyntax = errors.New("syntax error")
-	errExpiry = errors.New("expiry options are not supported")
-)
+var errSyntax = errors.New("syntax error")
 
 // getter is the read side of a database or of a transaction on it.
 type getter interface {
@@ -27,16 +25,27 @@ func lookup(g getter, key []byte) ([]byte, bool, error) {
 	return v, err == nil, err
 }
 
+// current is what a key holds when a command changes it.
+type current struct {
+	value    []byte
+	expireAt time.Time // zero for none
+	found    bool
+}
+
 // modify makes a read-modify-write of one key atomic: fn inspects the current
 // value and writes through tx, inside one engine update (D34). An error from
-// fn abandons the writes.
-func (s *Server) modify(key []byte, fn func(old []byte, found bool, tx *taukv.Tx) error) error {
+// fn abandons the writes. A write that is to keep the expiry of the key must
+// pass cur.expireAt to tx.PutWithExpiry: tx.Put clears it.
+func (s *Server) modify(key []byte, fn func(cur current, tx *taukv.Tx) error) error {
 	return s.db.Update(func(tx *taukv.Tx) error {
-		old, found, err := lookup(tx, key)
+		v, at, err := tx.GetWithExpiry(key)
+		if errors.Is(err, taukv.ErrNotFound) {
+			return fn(current{}, tx)
+		}
 		if err != nil {
 			return err
 		}
-		return fn(old, found, tx)
+		return fn(current{v, at, true}, tx)
 	})
 }
 
@@ -50,16 +59,20 @@ func replyValue(w *resp.Writer, v []byte, found bool) {
 }
 
 type setOptions struct {
-	nx, xx bool // set only if the key is absent, or present
-	get    bool // reply with the previous value
+	nx, xx  bool      // set only if the key is absent, or present
+	get     bool      // reply with the previous value
+	keepTTL bool      // keep the expiry of the previous value
+	expire  time.Time // when the new value expires, zero for never
 }
 
-// parseSetOptions parses the arguments after SET key value. The expiry
-// options are recognised so that they get an error of their own.
+// parseSetOptions parses the arguments after SET key value. As in Redis, a
+// syntax error is reported before a bad expiry time, and of a repeated expiry
+// option only the last counts.
 func parseSetOptions(args [][]byte) (o setOptions, err error) {
-	expiry := false
+	var unit string // the expiry option given, if any
+	var expiry []byte
 	for i := 0; i < len(args); i++ {
-		switch strings.ToLower(string(args[i])) {
+		switch opt := strings.ToLower(string(args[i])); opt {
 		case "nx":
 			if o.xx {
 				return o, errSyntax
@@ -73,38 +86,46 @@ func parseSetOptions(args [][]byte) (o setOptions, err error) {
 		case "get":
 			o.get = true
 		case "keepttl":
-			expiry = true
-		case "ex", "px", "exat", "pxat":
-			if i++; i == len(args) {
+			if unit != "" {
 				return o, errSyntax
 			}
-			expiry = true
+			o.keepTTL = true
+		case "ex", "px", "exat", "pxat":
+			if i++; i == len(args) || o.keepTTL || (unit != "" && unit != opt) {
+				return o, errSyntax
+			}
+			unit, expiry = opt, args[i]
 		default:
 			return o, errSyntax
 		}
 	}
-	if expiry {
-		return o, errExpiry
+	if unit != "" {
+		o.expire, err = expiryTime("set", unit, expiry)
 	}
-	return o, nil
+	return o, err
 }
 
 // setWithOptions writes value unless o forbids it. It returns the previous
 // value, whether there was one and whether value was written.
 func (s *Server) setWithOptions(key, value []byte, o setOptions) (old []byte, found, written bool, err error) {
-	err = s.modify(key, func(cur []byte, ok bool, tx *taukv.Tx) error {
-		old, found = cur, ok
-		if (o.nx && ok) || (o.xx && !ok) {
+	err = s.modify(key, func(cur current, tx *taukv.Tx) error {
+		old, found = cur.value, cur.found
+		if (o.nx && cur.found) || (o.xx && !cur.found) {
 			return nil
 		}
-		tx.Put(key, value)
+		expire := o.expire
+		if o.keepTTL {
+			expire = cur.expireAt
+		}
+		tx.PutWithExpiry(key, value, expire)
 		written = true
 		return nil
 	})
 	return old, found, written, err
 }
 
-// cmdSet implements SET key value [NX | XX] [GET].
+// cmdSet implements SET key value [NX | XX] [GET]
+// [EX seconds | PX milliseconds | EXAT time | PXAT time-ms | KEEPTTL].
 func cmdSet(s *Server, w *resp.Writer, args [][]byte) {
 	if len(args) == 3 {
 		if err := s.db.Put(args[1], args[2]); err != nil {
@@ -119,6 +140,11 @@ func cmdSet(s *Server, w *resp.Writer, args [][]byte) {
 		dbError(w, err)
 		return
 	}
+	if !o.nx && !o.xx && !o.get && !o.keepTTL {
+		// Nothing to read first.
+		s.setExpiring(w, args[1], args[2], o.expire)
+		return
+	}
 	old, found, written, err := s.setWithOptions(args[1], args[2], o)
 	switch {
 	case err != nil:
@@ -130,6 +156,15 @@ func cmdSet(s *Server, w *resp.Writer, args [][]byte) {
 	default:
 		w.Null()
 	}
+}
+
+// setExpiring writes value to expire at expire and replies OK.
+func (s *Server) setExpiring(w *resp.Writer, key, value []byte, expire time.Time) {
+	if err := s.db.PutWithExpiry(key, value, expire); err != nil {
+		dbError(w, err)
+		return
+	}
+	w.SimpleString("OK")
 }
 
 func cmdSetNX(s *Server, w *resp.Writer, args [][]byte) {
@@ -153,9 +188,9 @@ func cmdGetSet(s *Server, w *resp.Writer, args [][]byte) {
 func cmdGetDel(s *Server, w *resp.Writer, args [][]byte) {
 	var old []byte
 	var found bool
-	err := s.modify(args[1], func(cur []byte, ok bool, tx *taukv.Tx) error {
-		old, found = cur, ok
-		if ok {
+	err := s.modify(args[1], func(cur current, tx *taukv.Tx) error {
+		old, found = cur.value, cur.found
+		if cur.found {
 			tx.Delete(args[1])
 		}
 		return nil

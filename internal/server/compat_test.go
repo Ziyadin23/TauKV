@@ -45,12 +45,103 @@ func TestRedisCompat(t *testing.T) {
 		diffs := 0
 		for i := 0; i < n && diffs < 10; i++ {
 			args := randomCommand(rng)
-			if got, want := c.do(args...), redis.do(args...); got != want {
+			if got, want := c.do(args...), redis.do(args...); !sameReply(args[0], got, want) {
 				t.Errorf("command %d %q = %s, Redis replies %s", i, args, got, want)
 				diffs++
 			}
 		}
 	})
+}
+
+// sameReply compares the replies to one command. A reply that tells how long
+// a key has to live, or when it expires, may differ a little: the two servers
+// run the command at slightly different moments.
+func sameReply(name, got, want string) bool {
+	var slack int64
+	switch name {
+	case "TTL", "EXPIRETIME":
+		slack = 1
+	case "PTTL", "PEXPIRETIME":
+		slack = 2000
+	}
+	if got == want {
+		return true
+	}
+	a, errA := strconv.ParseInt(got, 10, 64)
+	b, errB := strconv.ParseInt(want, 10, 64)
+	return errA == nil && errB == nil && a >= 0 && b >= 0 && max(a-b, b-a) <= slack
+}
+
+// randomExpiryCommand returns a command about expiry. No lifetime it gives
+// can run out during a test, so that which keys exist does not depend on
+// timing: relative lifetimes are long, and absolute times far ahead or long
+// past. GT and LT come only with absolute times, as whether a relative one is
+// later than the key's depends on the milliseconds between the two commands.
+func randomExpiryCommand(rng *rand.Rand, key, value string) []string {
+	seconds := func() string { return strconv.Itoa(1000 + rng.IntN(1000)) }
+	absolute := func() string { return strconv.Itoa(4_000_000_000 + rng.IntN(5)) }
+	past := func() string { return strconv.Itoa(-rng.IntN(4)) }
+	pick := func(s ...string) string { return s[rng.IntN(len(s))] }
+	option := func() []string {
+		switch rng.IntN(8) {
+		case 0:
+			return []string{"EX", seconds()}
+		case 1:
+			return []string{"PX", seconds() + "000"}
+		case 2:
+			return []string{"EXAT", absolute()}
+		case 3:
+			return []string{"PXAT", absolute() + "000"}
+		case 4:
+			return []string{"KEEPTTL"}
+		case 5:
+			return []string{"EX", past()}
+		case 6:
+			return []string{"PERSIST"}
+		default:
+			return []string{"PXAT", "1"}
+		}
+	}
+	switch rng.IntN(10) {
+	case 0:
+		args := append([]string{"SET", key, value}, option()...)
+		if rng.IntN(2) == 0 {
+			args = append(args, pick("NX", "XX", "GET"))
+		}
+		return args
+	case 1:
+		return append([]string{"GETEX", key}, option()...)
+	case 2:
+		if rng.IntN(5) == 0 {
+			return []string{pick("SETEX", "PSETEX"), key, past(), value}
+		}
+		if rng.IntN(2) == 0 {
+			return []string{"SETEX", key, seconds(), value}
+		}
+		return []string{"PSETEX", key, seconds() + "000", value}
+	case 3:
+		args := []string{pick("EXPIREAT", "PEXPIREAT"), key, absolute()}
+		if args[0] == "PEXPIREAT" {
+			args[2] += "000"
+		}
+		for range rng.IntN(3) {
+			args = append(args, pick("NX", "XX", "GT", "LT"))
+		}
+		return args
+	case 4:
+		args := []string{"EXPIRE", key, seconds()}
+		if rng.IntN(3) == 0 {
+			args[2] = past()
+		}
+		for range rng.IntN(2) {
+			args = append(args, pick("NX", "XX"))
+		}
+		return args
+	case 5:
+		return []string{"PERSIST", key}
+	default:
+		return []string{pick("TTL", "PTTL", "EXPIRETIME", "PEXPIRETIME"), key}
+	}
 }
 
 // randomNumber returns an integer or decimal, often one that is awkward to
@@ -89,7 +180,9 @@ func randomCommand(rng *rand.Rand) []string {
 		}
 		return "abcdefgh"[:rng.IntN(9)]
 	}
-	switch rng.IntN(18) {
+	switch rng.IntN(24) {
+	case 18, 19, 20, 21, 22, 23:
+		return randomExpiryCommand(rng, key, value())
 	case 0:
 		args := []string{"SET", key, value()}
 		for range rng.IntN(3) {

@@ -46,17 +46,3 @@ func init() {
 }
 
 func TestSetCommands(t *testing.T) { runTable(t, "set") }
-
-func TestSetExpiryRejected(t *testing.T) {
-	ts := startServer(t, Config{})
-	c := dial(t, ts.addr)
-	for _, opts := range [][]string{{"EX", "1"}, {"PX", "1"}, {"EXAT", "1"}, {"PXAT", "1"}, {"KEEPTTL"}, {"NX", "ex", "1", "GET"}} {
-		args := append([]string{"SET", "k", "v"}, opts...)
-		if got := c.do(args...); got != "ERR(ERR expiry options are not supported)" {
-			t.Errorf("%q = %s", args, got)
-		}
-	}
-	if got := c.do("GET", "k"); got != "(nil)" {
-		t.Fatalf("rejected SET wrote %s", got)
-	}
-}
