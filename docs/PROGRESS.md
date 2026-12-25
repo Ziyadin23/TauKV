@@ -91,9 +91,16 @@
     compacting L0 first let L1 grow to 23× its budget, so every L0→L1 job
     rewrote hundreds of MB. Runs of 3M random puts with a stall over 3 s fell
     from 7 of 8 to 1 of 8, and throughput rose about 1.6×.
+  - Key expiry (D35): `SET EX/PX/EXAT/PXAT/KEEPTTL`, `SETEX`, `PSETEX`,
+    `GETEX`, `EXPIRE`/`PEXPIRE`/`EXPIREAT`/`PEXPIREAT` with `NX/XX/GT/LT`,
+    `TTL`, `PTTL`, `EXPIRETIME`, `PEXPIRETIME`, `PERSIST`. Expired keys are
+    hidden at read time and turned into tombstones by compaction. Databases
+    that use expiry cannot be read by v0.2.
 
 ## Next
-- Key expiry (`EX`/`PX`/`EXPIRE`/`TTL`).
+- Batch pipelined `SET … EX` and `SETEX` like plain `SET`s.
+- Active expiry, so space held by expired keys is freed without waiting for
+  a compaction.
 - Remaining write stalls: an L0→L1 compaction of up to ~70 MB still blocks
   writers for 1–2.5 s at the stop trigger.
 - Close the 1.4× gap to Redis for durable SETs (`-sync always`); background
