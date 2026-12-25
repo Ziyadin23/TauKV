@@ -78,9 +78,24 @@
   file, so it rarely runs beside another job, and extra workers raised write
   amplification by 4–15% without a measurable latency gain.
 
+- Towards v0.3.0:
+  - Server: `SET NX/XX/GET`, `SETNX`, `GETSET`, `GETDEL`, `INCR`, `DECR`,
+    `INCRBY`, `DECRBY`, `INCRBYFLOAT`, `APPEND`, `STRLEN`, `MSETNX`,
+    `GETRANGE`, `SETRANGE`, with replies checked against Redis 7.4
+    (`compat_test.go`, run with `TAUKV_REDIS_ADDR`).
+  - Engine: `DB.Update` runs a read-modify-write inside the group commit
+    (D34), so concurrent updates share one WAL record and fsync; the server
+    uses it for every read-modify-write command (INCR on one hot key with
+    `-sync always`: 782 → 4,241 requests/s).
+  - Compaction: L0 now competes with the other levels by score (D31). Always
+    compacting L0 first let L1 grow to 23× its budget, so every L0→L1 job
+    rewrote hundreds of MB. Runs of 3M random puts with a stall over 3 s fell
+    from 7 of 8 to 1 of 8, and throughput rose about 1.6×.
+
 ## Next
-- Shorter L0→L1 compactions (split by key range, or compact within L0
-  first), which cause the remaining long write stalls.
+- Key expiry (`EX`/`PX`/`EXPIRE`/`TTL`).
+- Remaining write stalls: an L0→L1 compaction of up to ~70 MB still blocks
+  writers for 1–2.5 s at the stop trigger.
 - Close the 1.4× gap to Redis for durable SETs (`-sync always`); background
   fsyncs were not shown to be the cause.
 
