@@ -339,6 +339,8 @@ func (db *DB) runCompaction(c *compaction, v *version) error {
 		}
 	}
 	m := iterator.NewMerging(iters...)
+	at := clock{db: db}
+	now := at.millis()
 
 	var (
 		outputs  []*fileMeta
@@ -394,7 +396,22 @@ func (db *DB) runCompaction(c *compaction, v *version) error {
 		}
 		lastUser = append(lastUser[:0], ukey...)
 		hasLast = true
-		if _, kind := base.DecodeTrailer(ikey); kind == base.KindDelete && isBaseLevelForKey(v, outputLevel, ukey) {
+		value := m.Value()
+		seq, kind := base.DecodeTrailer(ikey)
+		if kind == base.KindSetWithExpiry {
+			// An expired entry still hides older versions of its key, so it
+			// is replaced by a tombstone, which frees the value and can go
+			// only where any tombstone can.
+			expireAt, _, ok := base.SplitExpiry(value)
+			if !ok {
+				return abort(base.Corruptf("compaction: expiring value of %d bytes", len(value)))
+			}
+			if expired(expireAt, now) {
+				kind, value = base.KindDelete, nil
+				ikey = base.MakeInternalKey(nil, ukey, seq, kind)
+			}
+		}
+		if kind == base.KindDelete && isBaseLevelForKey(v, outputLevel, ukey) {
 			continue // nothing older left to hide
 		}
 		if w == nil {
@@ -404,7 +421,7 @@ func (db *DB) runCompaction(c *compaction, v *version) error {
 				return abort(err)
 			}
 		}
-		if err := w.Add(ikey, m.Value()); err != nil {
+		if err := w.Add(ikey, value); err != nil {
 			return abort(err)
 		}
 		// Each user key appears once in the output, so any entry boundary
