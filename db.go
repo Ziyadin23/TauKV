@@ -488,19 +488,19 @@ func (db *DB) makeRoomForWrite() error {
 	}
 }
 
-// Get returns the value for key, or ErrNotFound. The returned slice is a copy
-// owned by the caller. A key that has expired is not found.
-func (db *DB) Get(key []byte) ([]byte, error) {
-	now := clock{db: db}
-	value, _, err := db.get(key, &now)
-	return value, err
+// readState holds a consistent point-in-time view of the database's memtables,
+// SSTable version and sequence number. The caller holds a reference on v and
+// must release it with v.unref().
+type readState struct {
+	mem    *memtable.Memtable
+	frozen []frozenMemtable
+	v      *version
+	seq    uint64
 }
 
-// get returns a copy of the value of key and its expiry time, zero for none,
-// as of now.
-func (db *DB) get(key []byte, now *clock) ([]byte, int64, error) {
+func (db *DB) captureReadState() (readState, error) {
 	if db.closed.Load() {
-		return nil, 0, ErrClosed
+		return readState{}, ErrClosed
 	}
 	if h := db.opts.testBeforeReadState; h != nil {
 		h()
@@ -512,19 +512,31 @@ func (db *DB) get(key []byte, now *clock) ([]byte, int64, error) {
 	// a flush or compaction discard shadowed versions the snapshot needs
 	// (D14). See docs/PLAN.md.
 	db.mu.RLock()
-	mem, frozen, v := db.mem, db.frozen, db.current
-	seq := db.lastSeq.Load()
-	v.ref()
+	var frozen []frozenMemtable
+	if len(db.frozen) > 0 {
+		frozen = slices.Clone(db.frozen)
+	}
+	st := readState{
+		mem:    db.mem,
+		frozen: frozen,
+		v:      db.current,
+		seq:    db.lastSeq.Load(),
+	}
+	st.v.ref()
 	db.mu.RUnlock()
-	defer v.unref()
+	return st, nil
+}
 
-	value, kind, found := mem.Get(key, seq)
-	for i := len(frozen) - 1; i >= 0 && !found; i-- {
-		value, kind, found = frozen[i].mem.Get(key, seq)
+// get returns a copy of the value of key and its expiry time, zero for none,
+// as of now.
+func (st readState) get(key []byte, now *clock) ([]byte, int64, error) {
+	value, kind, found := st.mem.Get(key, st.seq)
+	for i := len(st.frozen) - 1; i >= 0 && !found; i-- {
+		value, kind, found = st.frozen[i].mem.Get(key, st.seq)
 	}
 	if !found {
 		var err error
-		if value, kind, found, err = v.get(key, seq); err != nil {
+		if value, kind, found, err = st.v.get(key, st.seq); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -536,6 +548,25 @@ func (db *DB) get(key []byte, now *clock) ([]byte, int64, error) {
 		return nil, 0, err
 	}
 	return slices.Clone(value), expireAt, nil
+}
+
+// Get returns the value for key, or ErrNotFound. The returned slice is a copy
+// owned by the caller. A key that has expired is not found.
+func (db *DB) Get(key []byte) ([]byte, error) {
+	now := clock{db: db}
+	value, _, err := db.get(key, &now)
+	return value, err
+}
+
+// get returns a copy of the value of key and its expiry time, zero for none,
+// as of now.
+func (db *DB) get(key []byte, now *clock) ([]byte, int64, error) {
+	st, err := db.captureReadState()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer st.v.unref()
+	return st.get(key, now)
 }
 
 // closeTables closes the readers of every table in the current version
