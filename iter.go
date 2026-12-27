@@ -38,35 +38,34 @@ type Iterator struct {
 // visible, and it skips the keys that had expired by then, not those that
 // expire afterwards. It must be closed.
 func (db *DB) Scan(start, end []byte) *Iterator {
-	if db.closed.Load() {
-		return &Iterator{err: ErrClosed, closed: true}
+	st, err := db.captureReadState()
+	if err != nil {
+		return &Iterator{err: err, closed: true}
 	}
-	if h := db.opts.testBeforeReadState; h != nil {
-		h()
-	}
-	// seq is loaded after the state, under the lock; see Get.
-	db.mu.RLock()
-	mem, frozen, v := db.mem, db.frozen, db.current
-	seq := db.lastSeq.Load()
-	v.ref()
-	db.mu.RUnlock()
+	now := clock{db: db}
+	now.millis()
+	return newIterator(st, now, start, end)
+}
 
+// newIterator builds an Iterator over st as of now. It takes ownership of the
+// caller's reference on st.v.
+func newIterator(st readState, now clock, start, end []byte) *Iterator {
 	var lastIncl []byte // tables are filtered by an inclusive upper bound
 	if end != nil {
 		lastIncl = end
 	}
-	iters := []iterator.Iterator{mem.NewIterator()}
-	for i := len(frozen) - 1; i >= 0; i-- {
-		iters = append(iters, frozen[i].mem.NewIterator())
+	iters := []iterator.Iterator{st.mem.NewIterator()}
+	for i := len(st.frozen) - 1; i >= 0; i-- {
+		iters = append(iters, st.frozen[i].mem.NewIterator())
 	}
-	for i := len(v.levels[0]) - 1; i >= 0; i-- {
-		if f := v.levels[0][i]; f.overlaps(start, lastIncl) {
+	for i := len(st.v.levels[0]) - 1; i >= 0; i-- {
+		if f := st.v.levels[0][i]; f.overlaps(start, lastIncl) {
 			iters = append(iters, f.reader.NewIterator())
 		}
 	}
 	for level := 1; level < numLevels; level++ {
 		var files []*fileMeta
-		for _, f := range v.levels[level] {
+		for _, f := range st.v.levels[level] {
 			if f.overlaps(start, lastIncl) {
 				files = append(files, f)
 			}
@@ -75,13 +74,11 @@ func (db *DB) Scan(start, end []byte) *Iterator {
 			iters = append(iters, &levelIter{files: files})
 		}
 	}
-	now := clock{db: db}
-	now.millis()
 	return &Iterator{
 		now:    now,
 		merged: iterator.NewMerging(iters...),
-		v:      v,
-		seq:    seq,
+		v:      st.v,
+		seq:    st.seq,
 		start:  bytes.Clone(start),
 		end:    bytes.Clone(end),
 	}

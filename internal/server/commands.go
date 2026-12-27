@@ -132,9 +132,14 @@ func cmdGet(s *Server, w *resp.Writer, args [][]byte) {
 
 // countExisting returns how many of keys exist; duplicates count each time.
 func (s *Server) countExisting(keys [][]byte) (int64, error) {
+	snap, err := s.db.NewSnapshot()
+	if err != nil {
+		return 0, err
+	}
+	defer snap.Close()
 	var n int64
 	for _, k := range keys {
-		_, err := s.db.Get(k)
+		_, err := snap.Get(k)
 		if err == nil {
 			n++
 		} else if !errors.Is(err, taukv.ErrNotFound) {
@@ -182,10 +187,16 @@ func cmdExists(s *Server, w *resp.Writer, args [][]byte) {
 }
 
 func cmdMGet(s *Server, w *resp.Writer, args [][]byte) {
+	snap, err := s.db.NewSnapshot()
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	defer snap.Close()
 	values := make([][]byte, len(args)-1)
 	found := make([]bool, len(args)-1)
 	for i, k := range args[1:] {
-		v, err := s.db.Get(k)
+		v, err := snap.Get(k)
 		if err != nil && !errors.Is(err, taukv.ErrNotFound) {
 			dbError(w, err)
 			return
