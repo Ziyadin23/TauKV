@@ -77,13 +77,22 @@ func (db *DB) writeLevel0Table(mem *memtable.Memtable) (*fileMeta, error) {
 		return nil, err
 	}
 	it := mem.NewIterator()
-	var lastUser []byte
+	var (
+		lastUser    []byte
+		minExpireAt int64
+	)
 	for it.First(); it.Valid(); it.Next() {
 		ukey := base.UserKey(it.Key())
 		if lastUser != nil && bytes.Equal(ukey, lastUser) {
 			continue
 		}
 		lastUser = ukey
+		_, kind := base.DecodeTrailer(it.Key())
+		if kind == base.KindSetWithExpiry {
+			if expireAt, _, ok := base.SplitExpiry(it.Value()); ok {
+				minExpireAt = updateMinExpire(minExpireAt, expireAt)
+			}
+		}
 		if err := w.Add(it.Key(), it.Value()); err != nil {
 			w.Abort()
 			return nil, err
@@ -94,7 +103,12 @@ func (db *DB) writeLevel0Table(mem *memtable.Memtable) (*fileMeta, error) {
 		return nil, err
 	}
 	db.counters.flushBytes.Add(int64(meta.Size))
-	return db.openTable(num, meta.Size, meta.Smallest, meta.Largest)
+	f, err := db.openTable(num, meta.Size, meta.Smallest, meta.Largest)
+	if err != nil {
+		return nil, err
+	}
+	f.minExpireAt.Store(minExpireAt)
+	return f, nil
 }
 
 // removeFile deletes a file that is no longer needed. Failures are ignored:

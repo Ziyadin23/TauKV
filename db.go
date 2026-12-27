@@ -95,7 +95,10 @@ type DB struct {
 
 	// lastSeq is the sequence number of the newest write visible to readers.
 	lastSeq atomic.Uint64
-	closed  atomic.Bool
+	// memMinExpireAt tracks the earliest unix-ms expiry timestamp among
+	// KindSetWithExpiry entries in the active memtable (0 if none).
+	memMinExpireAt atomic.Int64
+	closed         atomic.Bool
 
 	cache      *cache.Cache
 	tableStats sstable.Stats
@@ -142,6 +145,10 @@ func Open(dir string, opts *Options) (*DB, error) {
 		go db.syncLoop()
 	}
 	db.startCompactor()
+	if !db.opts.DisableCompaction && db.opts.ExpiryCheckInterval > 0 {
+		db.bg.Add(1)
+		go db.expiryLoop()
+	}
 	return db, nil
 }
 
@@ -348,7 +355,9 @@ func (db *DB) openTable(num, size uint64, smallest, largest []byte) (*fileMeta, 
 	if err != nil {
 		return nil, err
 	}
-	return &fileMeta{num: num, size: size, smallest: smallest, largest: largest, reader: r, path: path}, nil
+	f := &fileMeta{num: num, size: size, smallest: smallest, largest: largest, reader: r, path: path}
+	f.minExpireAt.Store(-1)
+	return f, nil
 }
 
 // logAndApply builds the next version from the current one and the edit,
@@ -450,42 +459,50 @@ func (db *DB) makeRoomForWrite() error {
 			db.counters.stallNanos.Add(int64(time.Since(t0)))
 		default:
 			db.mu.Unlock()
-			w, num, err := db.newLog()
-			if err != nil {
-				db.setBgErr(err)
-				return err
-			}
-			// Closing syncs the old log, which can take tens of milliseconds
-			// for a full memtable's worth of dirty data; do it off the write
-			// path (D27).
-			//
-			// The new log must not become durable before the old one: its
-			// first sync waits for the old log's close and reports its error.
-			prev := db.lastClose
-			if prev != nil {
-				w.SetPredecessor(prev.wait)
-			}
-			cur := &walClose{done: make(chan struct{})}
-			db.lastClose = cur
-			closed := cur.done
-			old := db.wal.Swap(w)
-			db.bg.Add(1)
-			go func() {
-				defer db.bg.Done()
-				defer close(cur.done)
-				if err := old.Close(); err != nil {
-					cur.err = err
-					db.setBgErr(err)
-				}
-			}()
-			db.mu.Lock()
-			db.frozen = append(db.frozen, frozenMemtable{db.mem, db.memLogNum, closed})
-			db.mem, db.memLogNum = memtable.New(), num
-			db.bgCond.Broadcast() // wake the flusher
-			db.mu.Unlock()
-			return nil
+			return db.rotateMemtableLocked()
 		}
 	}
+}
+
+// rotateMemtableLocked freezes the active memtable, starts closing its WAL in
+// the background, and installs a fresh active memtable and WAL.
+// Requires writeMu; must be called without db.mu held.
+func (db *DB) rotateMemtableLocked() error {
+	w, num, err := db.newLog()
+	if err != nil {
+		db.setBgErr(err)
+		return err
+	}
+	// Closing syncs the old log, which can take tens of milliseconds
+	// for a full memtable's worth of dirty data; do it off the write
+	// path (D27).
+	//
+	// The new log must not become durable before the old one: its
+	// first sync waits for the old log's close and reports its error.
+	prev := db.lastClose
+	if prev != nil {
+		w.SetPredecessor(prev.wait)
+	}
+	cur := &walClose{done: make(chan struct{})}
+	db.lastClose = cur
+	closed := cur.done
+	old := db.wal.Swap(w)
+	db.bg.Add(1)
+	go func() {
+		defer db.bg.Done()
+		defer close(cur.done)
+		if err := old.Close(); err != nil {
+			cur.err = err
+			db.setBgErr(err)
+		}
+	}()
+	db.mu.Lock()
+	db.frozen = append(db.frozen, frozenMemtable{db.mem, db.memLogNum, closed})
+	db.mem, db.memLogNum = memtable.New(), num
+	db.memMinExpireAt.Store(0)
+	db.bgCond.Broadcast() // wake the flusher
+	db.mu.Unlock()
+	return nil
 }
 
 // readState holds a consistent point-in-time view of the database's memtables,
