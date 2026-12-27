@@ -4,8 +4,10 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"strings"
@@ -28,6 +30,21 @@ type Config struct {
 	Version string
 	// Logger receives connection-level errors. Default slog.Default().
 	Logger *slog.Logger
+	// Password, when non-empty, requires clients to authenticate with AUTH
+	// before executing commands other than AUTH and QUIT.
+	Password string
+	// TLSConfig, when non-nil, wraps the listener passed to Serve with TLS.
+	// MinVersion defaults to tls.VersionTLS12 if unset.
+	TLSConfig *tls.Config
+	// IdleTimeout is the maximum time waiting for the next command between
+	// requests. Zero disables the timeout.
+	IdleTimeout time.Duration
+	// ReadTimeout is the maximum time to read a command. Zero disables the
+	// timeout.
+	ReadTimeout time.Duration
+	// WriteTimeout is the maximum time to flush replies to a client. Zero
+	// disables the timeout.
+	WriteTimeout time.Duration
 }
 
 // Server serves RESP clients.
@@ -37,11 +54,12 @@ type Server struct {
 	started time.Time
 	cursors cursorTable
 
-	mu       sync.Mutex
-	ln       net.Listener
-	conns    map[net.Conn]struct{}
-	shutdown bool
-	wg       sync.WaitGroup
+	mu           sync.Mutex
+	ln           net.Listener
+	conns        map[net.Conn]struct{}
+	shutdown     bool
+	shuttingDown atomic.Bool
+	wg           sync.WaitGroup
 
 	totalConns atomic.Int64
 	totalCmds  atomic.Int64
@@ -71,6 +89,13 @@ func New(db *taukv.DB, cfg Config) *Server {
 // Serve accepts connections on ln until Shutdown is called, then returns
 // ErrServerClosed.
 func (s *Server) Serve(ln net.Listener) error {
+	if s.cfg.TLSConfig != nil {
+		tlsCfg := s.cfg.TLSConfig.Clone()
+		if tlsCfg.MinVersion == 0 {
+			tlsCfg.MinVersion = tls.VersionTLS12
+		}
+		ln = tls.NewListener(ln, tlsCfg)
+	}
 	s.mu.Lock()
 	if s.shutdown {
 		s.mu.Unlock()
@@ -135,6 +160,7 @@ func reject(c net.Conn) {
 // commands it has already received, then closes it. If ctx expires first,
 // the remaining connections are closed forcibly and ctx's error is returned.
 func (s *Server) Shutdown(ctx context.Context) error {
+	s.shuttingDown.Store(true)
 	s.mu.Lock()
 	s.shutdown = true
 	ln := s.ln
@@ -174,6 +200,51 @@ func (s *Server) connectedClients() int {
 	return len(s.conns)
 }
 
+// setReadDeadline updates c's read deadline unless the server is shutting down,
+// in which case Shutdown's immediate deadline is preserved.
+func (s *Server) setReadDeadline(c net.Conn, d time.Time) {
+	if s.shuttingDown.Load() {
+		return
+	}
+	c.SetReadDeadline(d)
+	if s.shuttingDown.Load() {
+		c.SetReadDeadline(time.Now())
+	}
+}
+
+// readTimeoutReader switches from IdleTimeout to ReadTimeout once the first
+// bytes of a command arrive so a stalled partial command is bounded by
+// ReadTimeout even when IdleTimeout is longer (or vice versa).
+type readTimeoutReader struct {
+	c              net.Conn
+	srv            *Server
+	afterFirstRead time.Duration
+	deadlineSet    bool
+}
+
+func (rc *readTimeoutReader) Read(p []byte) (int, error) {
+	n, err := rc.c.Read(p)
+	if n > 0 && rc.afterFirstRead > 0 {
+		d := rc.afterFirstRead
+		rc.afterFirstRead = 0
+		rc.srv.setReadDeadline(rc.c, time.Now().Add(d))
+		rc.deadlineSet = true
+	}
+	return n, err
+}
+
+// deadlineWriter applies WriteTimeout before every underlying write to c so
+// both explicit flushes and mid-reply buffer overflows are bounded.
+type deadlineWriter struct {
+	c       net.Conn
+	timeout time.Duration
+}
+
+func (dw deadlineWriter) Write(p []byte) (int, error) {
+	dw.c.SetWriteDeadline(time.Now().Add(dw.timeout))
+	return dw.c.Write(p)
+}
+
 func (s *Server) handle(c net.Conn) {
 	defer func() {
 		c.Close()
@@ -182,39 +253,81 @@ func (s *Server) handle(c net.Conn) {
 		s.mu.Unlock()
 		s.wg.Done()
 	}()
-	r := resp.NewReader(c)
-	w := resp.NewWriter(c)
+	rc := &readTimeoutReader{c: c, srv: s}
+	var rawReader io.Reader = c
+	if s.cfg.IdleTimeout > 0 && s.cfg.ReadTimeout > 0 {
+		rawReader = rc
+	}
+	r := resp.NewReader(rawReader)
+	var rawWriter io.Writer = c
+	if s.cfg.WriteTimeout > 0 {
+		rawWriter = deadlineWriter{c: c, timeout: s.cfg.WriteTimeout}
+	}
+	w := resp.NewWriter(rawWriter)
+	authed := s.cfg.Password == ""
 	var pending [][]byte // a command read ahead while batching SETs
 	for {
 		args := pending
 		pending = nil
 		if args == nil {
+			if !r.CommandBuffered() && !s.shuttingDown.Load() {
+				var timeout time.Duration
+				rc.afterFirstRead = 0
+				if r.Buffered() == 0 {
+					if s.cfg.IdleTimeout > 0 {
+						timeout = s.cfg.IdleTimeout
+						if s.cfg.ReadTimeout > 0 {
+							rc.afterFirstRead = s.cfg.ReadTimeout
+						}
+					} else {
+						timeout = s.cfg.ReadTimeout
+					}
+				} else {
+					timeout = s.cfg.ReadTimeout
+				}
+				if timeout > 0 {
+					s.setReadDeadline(c, time.Now().Add(timeout))
+					rc.deadlineSet = true
+				} else if rc.deadlineSet {
+					s.setReadDeadline(c, time.Time{})
+					rc.deadlineSet = false
+				}
+			}
 			var err error
-			if args, err = r.ReadCommand(); err != nil {
-				s.connError(w, err)
+			args, err = r.ReadCommand()
+			rc.afterFirstRead = 0
+			if err != nil {
+				s.connError(c, w, err)
 				return
+			}
+			if rc.deadlineSet {
+				s.setReadDeadline(c, time.Time{})
+				rc.deadlineSet = false
 			}
 		}
 		s.totalCmds.Add(1)
 		var quit bool
 		batched := false
-		if r.CommandBuffered() {
+		if authed && r.CommandBuffered() {
 			if key, val, expire, ok := parseBatchableSet(args); ok {
 				batched = true
 				var err error
 				pending, err = s.execSetRun(w, r, key, val, expire)
 				if err != nil {
-					s.connError(w, err)
+					s.connError(c, w, err)
 					return
 				}
 			}
 		}
 		if !batched {
-			quit = s.exec(w, args)
+			quit = s.exec(w, args, &authed)
 		}
 		// Pipelining: replies are flushed only once every command already
 		// received has been executed.
 		if quit || (pending == nil && !r.CommandBuffered()) {
+			if s.cfg.WriteTimeout > 0 && w.Buffered() > 0 {
+				c.SetWriteDeadline(time.Now().Add(s.cfg.WriteTimeout))
+			}
 			if err := w.Flush(); err != nil {
 				return
 			}
@@ -227,12 +340,17 @@ func (s *Server) handle(c net.Conn) {
 
 // connError answers a protocol error and flushes pending replies before the
 // connection is closed.
-func (s *Server) connError(w *resp.Writer, err error) {
+func (s *Server) connError(c net.Conn, w *resp.Writer, err error) {
 	var pe *resp.ProtocolError
 	if errors.As(err, &pe) {
 		w.Error("ERR " + pe.Error())
 	}
-	w.Flush()
+	if w.Buffered() > 0 {
+		if s.cfg.WriteTimeout > 0 {
+			c.SetWriteDeadline(time.Now().Add(s.cfg.WriteTimeout))
+		}
+		w.Flush()
+	}
 }
 
 // parseBatchableSet reports whether args is an unconditional write command

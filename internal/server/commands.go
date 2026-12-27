@@ -74,15 +74,20 @@ func init() {
 		"select":      {2, cmdSelect},
 		"command":     {-1, cmdCommand},
 		"config":      {-2, cmdConfig},
+		"auth":        {-2, cmdAuth},
 	}
 }
 
 // exec runs one command and reports whether the connection should close.
-func (s *Server) exec(w *resp.Writer, args [][]byte) (quit bool) {
+func (s *Server) exec(w *resp.Writer, args [][]byte, authed *bool) (quit bool) {
 	name := strings.ToLower(string(args[0]))
 	if name == "quit" {
 		w.SimpleString("OK")
 		return true
+	}
+	if !*authed && name != "auth" {
+		w.Error(errNoAuth)
+		return false
 	}
 	cmd, ok := commands[name]
 	if !ok {
@@ -91,6 +96,12 @@ func (s *Server) exec(w *resp.Writer, args [][]byte) (quit bool) {
 	}
 	if (cmd.arity > 0 && len(args) != cmd.arity) || (cmd.arity < 0 && len(args) < -cmd.arity) {
 		w.Error(fmt.Sprintf("ERR wrong number of arguments for '%s' command", name))
+		return false
+	}
+	if name == "auth" {
+		if s.authenticate(w, args) {
+			*authed = true
+		}
 		return false
 	}
 	cmd.fn(s, w, args)
@@ -324,6 +335,8 @@ func cmdInfo(s *Server, w *resp.Writer, args [][]byte) {
 	line("flush_pending", boolInt(st.FlushPending))
 	line("flushes", st.Flushes)
 	line("compactions", st.Compactions)
+	line("expiry_compactions", st.ExpiryCompactions)
+	line("expired_keys_reclaimed", st.ExpiredKeysReclaimed)
 	line("write_stalls", st.WriteStalls)
 	line("user_bytes_written", st.UserBytes)
 	line("wal_bytes_written", st.WALBytes)
