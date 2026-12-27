@@ -97,10 +97,37 @@
     hidden at read time and turned into tombstones by compaction. Databases
     that use expiry cannot be read by v0.2.
 
+- Roadmap and hardening:
+  - Sharded LRU block cache (D36): `internal/cache` partitions capacity across
+    up to 64 power-of-2 shards (falling back to 1 shard for tiny capacities)
+    with an intrusive doubly-linked list and cache-line padding to cut
+    read-path lock contention.
+  - Explicit snapshots (D37): `DB.NewSnapshot()` returns a concurrent-safe
+    `*Snapshot` (`Get`, `GetWithExpiry`, `Scan`, `Close`) pinning the read
+    state, sequence number and frozen expiry clock. Server `MGET` and `EXISTS`
+    now read atomically from a snapshot.
+  - Active key expiry (D38): background `expiryLoop` controlled by
+    `Options.ExpiryCheckInterval` (default `1s`; negative disables) tracks
+    in-memory per-table and active-memtable earliest expiry timestamps,
+    lazily discovers reopened tables, rotates expired active memtables when
+    idle, and triggers expiry-driven compaction including in-place L6
+    compaction with zero on-disk format changes. Adds `Stats.ExpiryCompactions`
+    and `Stats.ExpiredKeysReclaimed` (also exposed in `INFO`).
+  - Pipelined expiring writes: the server now batches pipelined runs of
+    unconditional `SET` (`EX`/`PX`/`EXAT`/`PXAT`), `SETEX` and `PSETEX`
+    alongside plain `SET` into a single atomic `Batch`.
+  - Additional Redis commands: `UNLINK`, `RENAME`, `RENAMENX`, `KEYS`, `TYPE`,
+    `FLUSHDB` and `FLUSHALL`.
+  - Server hardening (D39): optional `AUTH` password protection (`-password` /
+    `TAUKV_PASSWORD`, constant-time comparison), stdlib TLS 1.2+ listener
+    (`-tls-cert`, `-tls-key`), and per-client `-idle-timeout`, `-read-timeout`
+    and `-write-timeout` that yield cleanly to graceful shutdown.
+  - Server CLI tuning flags: exposed `-block-size`, `-max-frozen-memtables`,
+    `-l0-compaction-trigger`, `-l0-stop-trigger`, `-level-size-base`,
+    `-target-file-size`, `-max-concurrent-compactions` and
+    `-expiry-check-interval`.
+
 ## Next
-- Batch pipelined `SET … EX` and `SETEX` like plain `SET`s.
-- Active expiry, so space held by expired keys is freed without waiting for
-  a compaction.
 - Remaining write stalls: an L0→L1 compaction of up to ~70 MB still blocks
   writers for 1–2.5 s at the stop trigger.
 - Close the 1.4× gap to Redis for durable SETs (`-sync always`); background

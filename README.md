@@ -42,7 +42,7 @@ Server flags:
 
 | flag | default | meaning |
 |------|---------|---------|
-| `-addr` | `127.0.0.1:6380` | listen address (there is no authentication; keep it private) |
+| `-addr` | `127.0.0.1:6380` | listen address (binds to localhost by default; see `-password` and `-tls-cert`/`-tls-key`) |
 | `-dir` | `taukv-data` | database directory |
 | `-sync` | `batch` | WAL fsync policy: `always`, `batch` or `off` (see [crash safety](#crash-safety)) |
 | `-sync-interval` | `100ms` | fsync period for `-sync=batch` |
@@ -50,6 +50,20 @@ Server flags:
 | `-memtable-size` | `4194304` | bytes buffered in memory before a flush |
 | `-cache-size` | `67108864` | block cache size in bytes |
 | `-bloom-bits` | `10` | Bloom filter bits per key (negative disables) |
+| `-block-size` | `4096` | target SSTable data block size in bytes |
+| `-max-frozen-memtables` | `2` | maximum full memtables queued for flush |
+| `-l0-compaction-trigger` | `4` | L0 file count that triggers compaction into L1 |
+| `-l0-stop-trigger` | `12` | L0 file count at which writes stall |
+| `-level-size-base` | `10485760` | target size budget of L1 in bytes |
+| `-target-file-size` | `2097152` | target SSTable size in bytes during compaction |
+| `-max-concurrent-compactions` | `1` | number of background compaction workers |
+| `-expiry-check-interval` | `1s` | active expiry scan interval (negative disables) |
+| `-password` | `""` | require `AUTH` password (falls back to `TAUKV_PASSWORD` env var) |
+| `-tls-cert` | `""` | path to PEM-encoded TLS certificate file (requires `-tls-key`) |
+| `-tls-key` | `""` | path to PEM-encoded TLS private key file (requires `-tls-cert`) |
+| `-idle-timeout` | `0` | close idle client connections after this duration (`0` disables) |
+| `-read-timeout` | `0` | maximum duration to read a client command (`0` disables) |
+| `-write-timeout` | `0` | maximum duration to flush replies to a client (`0` disables) |
 
 ### redis-cli
 
@@ -80,11 +94,11 @@ range `[START, END)`. Cursors are numbers, so `redis-cli --scan` works too.
 
 | group | commands |
 |-------|----------|
-| read | `GET`, `MGET`, `EXISTS`, `STRLEN`, `GETRANGE` |
-| write | `SET key value [NX \| XX] [GET] [EX s \| PX ms \| EXAT time \| PXAT ms-time \| KEEPTTL]`, `SETEX`, `PSETEX`, `SETNX`, `GETSET`, `GETDEL`, `MSET`, `MSETNX`, `DEL`, `APPEND`, `SETRANGE` |
+| read | `GET`, `MGET`, `EXISTS`, `STRLEN`, `GETRANGE`, `TYPE` |
+| write | `SET key value [NX \| XX] [GET] [EX s \| PX ms \| EXAT time \| PXAT ms-time \| KEEPTTL]`, `SETEX`, `PSETEX`, `SETNX`, `GETSET`, `GETDEL`, `MSET`, `MSETNX`, `DEL`, `UNLINK`, `RENAME`, `RENAMENX`, `APPEND`, `SETRANGE` |
 | expiry | `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT` (each with `NX \| XX \| GT \| LT`), `TTL`, `PTTL`, `EXPIRETIME`, `PEXPIRETIME`, `PERSIST`, `GETEX` |
 | counters | `INCR`, `DECR`, `INCRBY`, `DECRBY`, `INCRBYFLOAT` |
-| keyspace and server | `SCAN`, `DBSIZE`, `SELECT`, `INFO`, `CONFIG GET`, `COMMAND`, `PING`, `ECHO`, `QUIT` |
+| keyspace and server | `SCAN`, `KEYS`, `DBSIZE`, `FLUSHDB`, `FLUSHALL`, `SELECT`, `AUTH`, `INFO`, `CONFIG GET`, `COMMAND`, `PING`, `ECHO`, `QUIT` |
 
 Replies and error messages follow Redis 7. Commands that read a value before
 writing it are atomic: concurrent `INCR`s or `APPEND`s on one key never lose
@@ -110,10 +124,15 @@ value, expireAt, err := db.GetWithExpiry(key) // zero expireAt: never expires
 
 `Batch` and `Tx` have `PutWithExpiry` too. Where TauKV differs from Redis:
 
-- **No active expiry.** An expired key is invisible to every read at once, but
-  its bytes stay in memory and on disk until a compaction rewrites them. Data
-  that no compaction touches keeps its space. `DBSIZE` counts only live keys,
-  whereas Redis also counts expired keys it has not deleted yet.
+- **Active expiry.** An expired key is invisible to every read at once. In the
+  background, a periodic check controlled by `Options.ExpiryCheckInterval` /
+  `-expiry-check-interval` (default `1s`; negative disables it) rotates an
+  active memtable holding expired entries when the flush queue is idle and
+  triggers expiry-driven compaction for SSTables whose earliest expiry time has
+  passed (including in-place compaction at L6). Reopened SSTables have their
+  expiry metadata discovered lazily in the background without changing the
+  on-disk format. `DBSIZE` counts only live keys, whereas Redis also counts
+  expired keys it has not deleted yet.
 - **The clock is the machine's.** Expiry times are absolute wall-clock times
   in unix milliseconds, as Redis persists them. If the clock is set forward,
   keys expire early, and compaction may remove them for good. If it is set
@@ -187,10 +206,13 @@ func main() {
 }
 ```
 
+For consistent multi-key reads and scans at a single point in time (with a
+frozen expiry clock), use `db.NewSnapshot()` and close the snapshot when done.
 The zero value of `Options` is valid. The fields you are most likely to
 change are `Sync`, `MemtableSize`, `BloomBitsPerKey` and `BlockCacheSize`; see
 [options.go](options.go). `db.Stats()` reports level sizes, flush and
-compaction counts, cache hits, Bloom filter savings and write amplification.
+compaction counts, expiry reclamation counts, cache hits, Bloom filter savings
+and write amplification.
 
 ## Architecture
 
@@ -224,7 +246,7 @@ Writers wait only when the queue of frozen memtables is full.
 
 **Read path:** active memtable → frozen memtables newest to oldest → L0 files newest to oldest →
 one file per deeper level. A table whose Bloom filter rules the key out is
-skipped without reading any block. Data blocks go through an LRU cache.
+skipped without reading any block. Data blocks go through a sharded LRU cache.
 
 **Compaction:** leveled. When L0 has 4 files they are merged with the
 overlapping L1 files; when a deeper level exceeds its size budget (10× the
@@ -329,7 +351,8 @@ Each important decision is recorded with its alternatives in
 - **A WAL header with its own checksum**, so a damaged length is reported as
   corruption instead of being mistaken for the end of the log.
 - **Group commit**: concurrent writers share one WAL record and one fsync;
-  the server also commits a pipelined run of `SET`s as one batch.
+  the server also commits a pipelined run of unconditional `SET`, `SETEX` and
+  `PSETEX` commands as one batch.
 - **Reference-counted versions** so compaction never blocks or breaks readers.
 - **Numeric `SCAN` cursors backed by a server-side table**, so `SCAN` is
   sorted and O(log n) per page while `redis-cli --scan` still works.
@@ -338,18 +361,10 @@ Each important decision is recorded with its alternatives in
 
 - Single node, no replication; one database (`SELECT 0` only).
 - No data types other than strings.
-- Expired keys are only removed by compaction (see [expiry](#expiry)), and
-  `SCAN` and `DBSIZE` still step over them until then.
-- Pipelined `SET`s with options, `SETEX` among them, are committed one at a
-  time, not as one batch, so with `-sync=always` each costs a connection an
-  fsync.
 - `DB.Update`, which read-modify-write commands use, runs its function while
   writes are held up, so one that reads from disk delays every writer.
-- `MGET` and `EXISTS` with several keys are not snapshots: they can see part
-  of a concurrent `MSET`.
-- No authentication or TLS; the server binds to localhost by default.
-- `DBSIZE` scans every key (O(n)); `DEL`/`EXISTS` counts are computed with a
-  lookup per key.
+- `DBSIZE`, `KEYS` and `FLUSHDB`/`FLUSHALL` scan every key (O(n));
+  `DEL`/`UNLINK`/`EXISTS` counts are computed with a lookup per key.
 - `SCAN` cursors are kept in a server-side table of the 10,000 most recent; an
   older cursor returns an error.
 - Data blocks are neither compressed nor prefix-encoded.
