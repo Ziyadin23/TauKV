@@ -71,6 +71,11 @@ type Options struct {
 	// DisableCompaction stops background compactions (used by tests and
 	// benchmarks). Flushes still happen.
 	DisableCompaction bool
+	// ExpiryCheckInterval is how often the background active expiry loop checks
+	// for expired keys in the active memtable and SSTables. Default 1s. A
+	// negative value disables active expiry (lazy-only behavior). Active expiry
+	// is also disabled whenever DisableCompaction is true.
+	ExpiryCheckInterval time.Duration
 
 	// testNow, if set, replaces the clock that expiry times are compared
 	// with.
@@ -133,6 +138,9 @@ func (o *Options) withDefaults() Options {
 	}
 	if r.TargetFileSize <= 0 {
 		r.TargetFileSize = 2 << 20
+	}
+	if r.ExpiryCheckInterval == 0 {
+		r.ExpiryCheckInterval = time.Second
 	}
 	return r
 }

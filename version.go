@@ -27,6 +27,12 @@ type fileMeta struct {
 	// compacting is set while a running compaction has the file as an
 	// input; guarded by DB.mu.
 	compacting bool
+	// minExpireAt tracks the earliest unix-ms expiry timestamp among
+	// KindSetWithExpiry entries in this table:
+	//   -1: unknown (table loaded from MANIFEST on Open before inspection)
+	//    0: known to contain no KindSetWithExpiry entries
+	//   >0: earliest expiry timestamp in unix milliseconds
+	minExpireAt atomic.Int64
 }
 
 func (f *fileMeta) smallestUser() []byte { return base.UserKey(f.smallest) }
