@@ -197,14 +197,19 @@ func (s *Server) handle(c net.Conn) {
 		}
 		s.totalCmds.Add(1)
 		var quit bool
-		if batchableSet(args) && r.CommandBuffered() {
-			var err error
-			pending, err = s.execSetRun(w, r, args)
-			if err != nil {
-				s.connError(w, err)
-				return
+		batched := false
+		if r.CommandBuffered() {
+			if key, val, expire, ok := parseBatchableSet(args); ok {
+				batched = true
+				var err error
+				pending, err = s.execSetRun(w, r, key, val, expire)
+				if err != nil {
+					s.connError(w, err)
+					return
+				}
 			}
-		} else {
+		}
+		if !batched {
 			quit = s.exec(w, args)
 		}
 		// Pipelining: replies are flushed only once every command already
@@ -230,19 +235,63 @@ func (s *Server) connError(w *resp.Writer, err error) {
 	w.Flush()
 }
 
-func isPlainSet(args [][]byte) bool {
-	return len(args) == 3 && len(args[0]) == 3 && strings.EqualFold(string(args[0]), "set")
-}
-
-// batchableSet reports whether args is a plain SET the engine will accept.
-// Invalid ones are run alone so that only they get an error.
-func batchableSet(args [][]byte) bool {
-	return isPlainSet(args) && len(args[1]) <= taukv.MaxKeySize && len(args[2]) <= taukv.MaxValueSize
+// parseBatchableSet reports whether args is an unconditional write command
+// that always replies OK (plain SET, SET with only EX/PX/EXAT/PXAT, SETEX, or
+// PSETEX) and that the engine will accept. Invalid commands and conditional or
+// reading SET forms (NX, XX, GET, KEEPTTL) return ok = false so they run alone
+// via s.exec in exact command order.
+func parseBatchableSet(args [][]byte) (key, val []byte, expire time.Time, ok bool) {
+	if len(args) < 3 {
+		return nil, nil, time.Time{}, false
+	}
+	switch len(args[0]) {
+	case 3:
+		if !strings.EqualFold(string(args[0]), "set") {
+			return nil, nil, time.Time{}, false
+		}
+		key, val = args[1], args[2]
+		if len(args) > 3 {
+			o, err := parseSetOptions(args[3:])
+			if err != nil || !o.blind() {
+				return nil, nil, time.Time{}, false
+			}
+			expire = o.expire
+		}
+	case 5:
+		if len(args) != 4 || !strings.EqualFold(string(args[0]), "setex") {
+			return nil, nil, time.Time{}, false
+		}
+		var err error
+		expire, err = expiryTime("setex", "ex", args[2])
+		if err != nil {
+			return nil, nil, time.Time{}, false
+		}
+		key, val = args[1], args[3]
+	case 6:
+		if len(args) != 4 || !strings.EqualFold(string(args[0]), "psetex") {
+			return nil, nil, time.Time{}, false
+		}
+		var err error
+		expire, err = expiryTime("psetex", "px", args[2])
+		if err != nil {
+			return nil, nil, time.Time{}, false
+		}
+		key, val = args[1], args[3]
+	default:
+		return nil, nil, time.Time{}, false
+	}
+	if len(key) > taukv.MaxKeySize || len(val) > taukv.MaxValueSize {
+		return nil, nil, time.Time{}, false
+	}
+	return key, val, expire, true
 }
 
 // maxSetOverhead bounds the encoded size of an operation beyond its key and
-// value: one kind byte and two uvarint lengths.
-const maxSetOverhead = 1 + 2*binary.MaxVarintLen64
+// value: one kind byte, two uvarint lengths, and an 8-byte expiry timestamp.
+const (
+	batchHeaderLen = 12
+	maxSetOverhead = 1 + 2*binary.MaxVarintLen64 + 8
+)
 
 // Limits for combining pipelined SETs into one batch.
 const (
@@ -250,34 +299,36 @@ const (
 	maxSetRunBytes = 1 << 20
 )
 
-// execSetRun commits a run of consecutive plain SET commands that are
-// already buffered (pipelined) as one atomic batch: one WAL record and, with
-// -sync=always, one fsync for the whole run, like Redis's fsync per event
-// loop iteration. Every SET in the run is answered with OK after the batch
-// commits. The first command that is not a plain SET is returned so the
-// caller runs it next, which keeps the order of effects and replies. A SET
-// the engine would reject ends the run too, so it fails alone.
-func (s *Server) execSetRun(w *resp.Writer, r *resp.Reader, first [][]byte) (next [][]byte, readErr error) {
+// execSetRun commits a run of consecutive unconditional SET, SETEX, and PSETEX
+// commands that are already buffered (pipelined) as one atomic batch: one WAL
+// record and, with -sync=always, one fsync for the whole run, like Redis's
+// fsync per event loop iteration. Every command in the run is answered with OK
+// after the batch commits. The first command that is not batchable is returned
+// so the caller runs it next, which keeps the order of effects and replies. An
+// invalid command or one the engine would reject ends the run too, so it fails
+// alone.
+func (s *Server) execSetRun(w *resp.Writer, r *resp.Reader, key, val []byte, expire time.Time) (next [][]byte, readErr error) {
 	var b taukv.Batch
-	b.Put(first[1], first[2])
-	n, size := 1, len(first[1])+len(first[2])
+	b.PutWithExpiry(key, val, expire)
+	n, size := 1, len(key)+len(val)
 	for r.CommandBuffered() && n < maxSetRun && size < maxSetRunBytes {
 		args, err := r.ReadCommand()
 		if err != nil {
 			readErr = err
 			break
 		}
-		if !batchableSet(args) {
+		k, v, exp, ok := parseBatchableSet(args)
+		if !ok {
 			next = args
 			break
 		}
-		opSize := len(args[1]) + len(args[2])
-		if size+opSize+maxSetOverhead*(n+1) > taukv.MaxBatchSize {
+		opSize := len(k) + len(v)
+		if batchHeaderLen+size+opSize+maxSetOverhead*(n+1) > taukv.MaxBatchSize {
 			next = args
 			break
 		}
 		s.totalCmds.Add(1)
-		b.Put(args[1], args[2])
+		b.PutWithExpiry(k, v, exp)
 		n++
 		size += opSize
 	}

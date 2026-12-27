@@ -65,6 +65,12 @@ type setOptions struct {
 	expire  time.Time // when the new value expires, zero for never
 }
 
+// blind reports whether o is an unconditional write that replies OK without
+// reading the key first.
+func (o setOptions) blind() bool {
+	return !o.nx && !o.xx && !o.get && !o.keepTTL
+}
+
 // parseSetOptions parses the arguments after SET key value. As in Redis, a
 // syntax error is reported before a bad expiry time, and of a repeated expiry
 // option only the last counts.
@@ -140,7 +146,7 @@ func cmdSet(s *Server, w *resp.Writer, args [][]byte) {
 		dbError(w, err)
 		return
 	}
-	if !o.nx && !o.xx && !o.get && !o.keepTTL {
+	if o.blind() {
 		// Nothing to read first.
 		s.setExpiring(w, args[1], args[2], o.expire)
 		return
