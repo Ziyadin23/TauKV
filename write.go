@@ -157,11 +157,6 @@ func (db *DB) commitGroup(group []*pendingWrite) (int, error) {
 	mem := db.mem // only replaced under writeMu, which we hold
 	if _, _, err := decodeBatch(data, func(seq uint64, kind base.Kind, key, value []byte) {
 		mem.Add(seq, kind, key, value)
-		if kind == base.KindSetWithExpiry {
-			if expireAt, _, ok := base.SplitExpiry(value); ok {
-				lowerAtomicMinExpire(&db.memMinExpireAt, expireAt)
-			}
-		}
 	}); err != nil {
 		return n, err
 	}

@@ -36,6 +36,8 @@ type frozenMemtable struct {
 	// background (see makeRoomForWrite); the flusher waits for it before it
 	// deletes the file.
 	walClosed <-chan struct{}
+	// expiry is set if active expiry froze the memtable before it was full.
+	expiry bool
 }
 
 // walClose tracks the background sync and close of a rotated-out WAL.
@@ -83,6 +85,9 @@ type DB struct {
 	// running lists the compactions in progress; they never conflict with
 	// each other (see conflicts).
 	running []*compaction
+	// expiryPaused stops expiry compactions after one failed, until the next
+	// tick of expiryLoop.
+	expiryPaused bool
 
 	// Writers queue here; the writer at the head commits the whole queue
 	// as one group (see write.go).
@@ -95,10 +100,7 @@ type DB struct {
 
 	// lastSeq is the sequence number of the newest write visible to readers.
 	lastSeq atomic.Uint64
-	// memMinExpireAt tracks the earliest unix-ms expiry timestamp among
-	// KindSetWithExpiry entries in the active memtable (0 if none).
-	memMinExpireAt atomic.Int64
-	closed         atomic.Bool
+	closed  atomic.Bool
 
 	cache      *cache.Cache
 	tableStats sstable.Stats
@@ -356,13 +358,27 @@ func (db *DB) openTable(num, size uint64, smallest, largest []byte) (*fileMeta, 
 		return nil, err
 	}
 	f := &fileMeta{num: num, size: size, smallest: smallest, largest: largest, reader: r, path: path}
-	f.minExpireAt.Store(-1)
+	f.expiryDueAt.Store(expiryUnknown)
 	return f, nil
+}
+
+// installError is a failure of logAndApply after which the manifest on disk
+// may already list the files of the edit. They must not be deleted, and the
+// database must not go on as if nothing had happened.
+type installError struct{ error }
+
+func (e installError) Unwrap() error { return e.error }
+
+// maybeInstalled reports whether err is, or wraps, an installError.
+func maybeInstalled(err error) bool {
+	var e installError
+	return errors.As(err, &e)
 }
 
 // logAndApply builds the next version from the current one and the edit,
 // writes it to the manifest and installs it. install, if not nil, runs under
-// db.mu together with the swap. Waiters on bgCond are woken.
+// db.mu together with the swap. Waiters on bgCond are woken. Unless it fails
+// with an installError, a failure leaves the manifest as it was.
 func (db *DB) logAndApply(edit *versionEdit, install func()) error {
 	db.manifestMu.Lock()
 	defer db.manifestMu.Unlock()
@@ -386,14 +402,17 @@ func (db *DB) logAndApply(edit *versionEdit, install func()) error {
 		err = db.opts.testManifestWriteHook(edit)
 	}
 	if err != nil {
-		// Drop the new version without deleting any file. The manifest may
-		// nevertheless be durable (the rename can succeed before the
-		// directory sync fails), so the files the edit added must stay; if
-		// the manifest does not list them, Open cleans them up.
+		// Drop the new version without deleting any file: that is up to the
+		// caller. The manifest may be durable even so (the rename can succeed
+		// before the directory sync fails), in which case the files the edit
+		// added must stay; if it does not list them, Open cleans them up.
 		for _, files := range next.levels {
 			for _, f := range files {
 				f.refs.Add(-1)
 			}
+		}
+		if !errors.Is(err, fsutil.ErrUnchanged) {
+			err = installError{err}
 		}
 		return err
 	}
@@ -464,8 +483,7 @@ func (db *DB) makeRoomForWrite() error {
 	}
 }
 
-// rotateMemtableLocked freezes the active memtable, starts closing its WAL in
-// the background, and installs a fresh active memtable and WAL.
+// rotateMemtableLocked freezes the active memtable and starts a new one.
 // Requires writeMu; must be called without db.mu held.
 func (db *DB) rotateMemtableLocked() error {
 	w, num, err := db.newLog()
@@ -473,6 +491,15 @@ func (db *DB) rotateMemtableLocked() error {
 		db.setBgErr(err)
 		return err
 	}
+	db.installMemtable(w, num, false)
+	return nil
+}
+
+// installMemtable freezes the active memtable, starts closing its WAL in the
+// background, and installs a fresh memtable with w, the WAL numbered num.
+// expiry is as in frozenMemtable.
+// Requires writeMu; must be called without db.mu held.
+func (db *DB) installMemtable(w *wal.Writer, num uint64, expiry bool) {
 	// Closing syncs the old log, which can take tens of milliseconds
 	// for a full memtable's worth of dirty data; do it off the write
 	// path (D27).
@@ -497,12 +524,10 @@ func (db *DB) rotateMemtableLocked() error {
 		}
 	}()
 	db.mu.Lock()
-	db.frozen = append(db.frozen, frozenMemtable{db.mem, db.memLogNum, closed})
+	db.frozen = append(db.frozen, frozenMemtable{db.mem, db.memLogNum, closed, expiry})
 	db.mem, db.memLogNum = memtable.New(), num
-	db.memMinExpireAt.Store(0)
 	db.bgCond.Broadcast() // wake the flusher
 	db.mu.Unlock()
-	return nil
 }
 
 // readState holds a consistent point-in-time view of the database's memtables,

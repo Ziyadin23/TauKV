@@ -71,10 +71,11 @@ type Options struct {
 	// DisableCompaction stops background compactions (used by tests and
 	// benchmarks). Flushes still happen.
 	DisableCompaction bool
-	// ExpiryCheckInterval is how often the background active expiry loop checks
-	// for expired keys in the active memtable and SSTables. Default 1s. A
-	// negative value disables active expiry (lazy-only behavior). Active expiry
-	// is also disabled whenever DisableCompaction is true.
+	// ExpiryCheckInterval is how often active expiry looks for SSTables, and for
+	// an idle memtable, of which so much has expired that rewriting them is
+	// worth the I/O. Default 1s. With a negative value, or if DisableCompaction
+	// is set, only ordinary compactions free the space of expired keys. Reads
+	// never return expired keys either way.
 	ExpiryCheckInterval time.Duration
 
 	// testNow, if set, replaces the clock that expiry times are compared

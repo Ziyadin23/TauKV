@@ -1,6 +1,7 @@
 package fsutil
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -41,4 +42,22 @@ func TestLockIsExclusive(t *testing.T) {
 		t.Fatalf("lock after release: %v", err)
 	}
 	g.Close()
+}
+
+// TestWriteFileAtomicUnchanged checks that a failure before the rename is
+// reported as leaving the file alone.
+func TestWriteFileAtomicUnchanged(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "MANIFEST")
+	if err := WriteFileAtomic(path, []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path+".tmp", 0o755); err != nil { // cannot be opened as a file
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(path, []byte("second")); !errors.Is(err, ErrUnchanged) {
+		t.Fatalf("err = %v, want ErrUnchanged", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "first" {
+		t.Fatalf("got %q, %v", got, err)
+	}
 }

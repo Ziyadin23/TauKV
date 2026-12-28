@@ -31,24 +31,29 @@ func (a keySpan) overlaps(b keySpan) bool {
 type compaction struct {
 	level       int
 	outputLevel int
-	expiry      bool
-	inputs      [2][]*fileMeta
-	span        [2]keySpan
+	// expiry marks a compaction made only to free expired entries. It is
+	// optional, so its failure is not a background error.
+	expiry bool
+	inputs [2][]*fileMeta
+	span   [2]keySpan
 }
 
 // newCompaction builds a normal compaction from level into level+1 with its
 // key spans.
 func newCompaction(level int, in0, in1 []*fileMeta) *compaction {
-	return newCompactionWithOutput(level, level+1, false, in0, in1)
+	return newCompactionInto(level, level+1, in0, in1)
 }
 
-// newCompactionWithOutput builds a compaction from level into outputLevel.
-func newCompactionWithOutput(level, outputLevel int, expiry bool, in0, in1 []*fileMeta) *compaction {
-	c := &compaction{
-		level:       level,
-		outputLevel: outputLevel,
-		expiry:      expiry,
-	}
+// newExpiryCompaction builds a compaction that frees expired entries, from
+// level into outputLevel, which may be level itself.
+func newExpiryCompaction(level, outputLevel int, in0, in1 []*fileMeta) *compaction {
+	c := newCompactionInto(level, outputLevel, in0, in1)
+	c.expiry = true
+	return c
+}
+
+func newCompactionInto(level, outputLevel int, in0, in1 []*fileMeta) *compaction {
+	c := &compaction{level: level, outputLevel: outputLevel}
 	c.inputs[0], c.inputs[1] = in0, in1
 	lo, hi := keyRange(in0)
 	c.span[0] = keySpan{lo, hi}
@@ -61,8 +66,8 @@ func newCompactionWithOutput(level, outputLevel int, expiry bool, in0, in1 []*fi
 // an L0 compaction while the other is too (L0 files overlap, so they must
 // reach L1 in order), or they touch a common level with overlapping key
 // ranges. The second case covers two compactions of one level pair, a
-// compaction whose output level is the other's input level, and same-level
-// in-place compactions at the bottom-most level.
+// compaction whose output level is the other's input level, and compactions
+// that rewrite a table in place.
 func conflicts(a, b *compaction) bool {
 	if a.level == 0 && b.level == 0 {
 		return true
@@ -155,9 +160,8 @@ func (db *DB) conflictsRunning(c, reserved *compaction) bool {
 // compaction is blocked by a running one, lower-ranked compactions that would
 // conflict with it are not started either, so that L0 is not starved.
 //
-// When no normal compaction is selected and active expiry is enabled, tables
-// whose earliest known expiry timestamp has passed are selected for expiry
-// compaction (including in-place compaction at the bottom-most level).
+// Only when no normal compaction can start are tables of expired entries
+// considered; see pickExpiryCompaction.
 // Requires db.mu.
 func (db *DB) pickCompaction(v *version) *compaction {
 	type candidate struct {
@@ -215,51 +219,8 @@ func (db *DB) pickCompaction(v *version) *compaction {
 			}
 		}
 	}
-	if db.opts.ExpiryCheckInterval > 0 {
+	if db.opts.ExpiryCheckInterval > 0 && !db.expiryPaused {
 		return db.pickExpiryCompaction(v, reserved)
-	}
-	return nil
-}
-
-// pickExpiryCompaction picks a table containing expired keys for background
-// reclamation. Requires db.mu.
-func (db *DB) pickExpiryCompaction(v *version, reserved *compaction) *compaction {
-	now := (&clock{db: db}).millis()
-	if !db.l0Running() && len(v.levels[0]) > 0 {
-		hasExpired := false
-		for _, f := range v.levels[0] {
-			if exp := f.minExpireAt.Load(); exp > 0 && expired(exp, now) {
-				hasExpired = true
-				break
-			}
-		}
-		if hasExpired {
-			in0 := slices.Clone(v.levels[0])
-			smallest, largest := keyRange(in0)
-			c := newCompactionWithOutput(0, 1, true, in0, overlappingFiles(v.levels[1], smallest, largest))
-			if !db.conflictsRunning(c, reserved) {
-				return c
-			}
-		}
-	}
-	for level := 1; level < numLevels; level++ {
-		for _, pick := range v.levels[level] {
-			exp := pick.minExpireAt.Load()
-			if exp <= 0 || !expired(exp, now) {
-				continue
-			}
-			var in1 []*fileMeta
-			outLevel := level + 1
-			if level == numLevels-1 {
-				outLevel = level
-			} else {
-				in1 = overlappingFiles(v.levels[level+1], pick.smallestUser(), pick.largestUser())
-			}
-			c := newCompactionWithOutput(level, outLevel, true, []*fileMeta{pick}, in1)
-			if !db.conflictsRunning(c, reserved) {
-				return c
-			}
-		}
 	}
 	return nil
 }
@@ -344,6 +305,10 @@ func (db *DB) compactLoop() {
 		err := db.runCompaction(c, v)
 		v.unref()
 		db.mu.Lock()
+		if err != nil && c.expiry && !maybeInstalled(err) && !errors.Is(err, errCompactionAborted) {
+			db.expiryCompactionFailed(c, err)
+			err = nil
+		}
 		db.finishCompaction(c)
 		db.mu.Unlock()
 		if errors.Is(err, errCompactionAborted) {
@@ -409,14 +374,14 @@ func (db *DB) runCompaction(c *compaction, v *version) error {
 	now := at.millis()
 
 	var (
-		outputs      []*fileMeta
-		w            *sstable.Writer
-		wNum         uint64
-		curMinExpire int64
-		reclaimed    int64
-		lastUser     []byte
-		hasLast      bool
-		n            int
+		outputs   []*fileMeta
+		w         *sstable.Writer
+		wNum      uint64
+		profile   expiryProfile // of the table being written
+		reclaimed int64
+		lastUser  []byte
+		hasLast   bool
+		n         int
 	)
 	// abort discards the outputs of a compaction that failed before the
 	// manifest was written.
@@ -433,8 +398,6 @@ func (db *DB) runCompaction(c *compaction, v *version) error {
 	finish := func() error {
 		meta, err := w.Finish()
 		w = nil
-		minExp := curMinExpire
-		curMinExpire = 0
 		if err != nil {
 			return err
 		}
@@ -443,7 +406,8 @@ func (db *DB) runCompaction(c *compaction, v *version) error {
 			removeFile(tableFileName(db.dir, wNum))
 			return err
 		}
-		f.minExpireAt.Store(minExp)
+		profile.setTable(f)
+		profile = expiryProfile{}
 		outputs = append(outputs, f)
 		db.counters.compactionBytes.Add(int64(meta.Size))
 		return nil
@@ -469,7 +433,6 @@ func (db *DB) runCompaction(c *compaction, v *version) error {
 		hasLast = true
 		value := m.Value()
 		seq, kind := base.DecodeTrailer(ikey)
-		var entryExpireAt int64
 		if kind == base.KindSetWithExpiry {
 			// An expired entry still hides older versions of its key, so it
 			// is replaced by a tombstone, which frees the value and can go
@@ -482,8 +445,6 @@ func (db *DB) runCompaction(c *compaction, v *version) error {
 				kind, value = base.KindDelete, nil
 				ikey = base.MakeInternalKey(nil, ukey, seq, kind)
 				reclaimed++
-			} else {
-				entryExpireAt = expireAt
 			}
 		}
 		if kind == base.KindDelete && isBaseLevelForKey(v, outputLevel, ukey) {
@@ -499,9 +460,7 @@ func (db *DB) runCompaction(c *compaction, v *version) error {
 		if err := w.Add(ikey, value); err != nil {
 			return abort(err)
 		}
-		if entryExpireAt > 0 {
-			curMinExpire = updateMinExpire(curMinExpire, entryExpireAt)
-		}
+		profile.add(ikey, value)
 		// Each user key appears once in the output, so any entry boundary
 		// is a valid split point.
 		if w.EstimatedSize() >= uint64(db.opts.TargetFileSize) {
@@ -536,6 +495,9 @@ func (db *DB) runCompaction(c *compaction, v *version) error {
 			db.compactPointer[c.level] = append([]byte(nil), c.inputs[0][0].largestUser()...)
 		}
 	})
+	if err != nil && !maybeInstalled(err) {
+		return abort(err)
+	}
 	if err != nil {
 		// The manifest write may have reached the disk before failing (the
 		// rename succeeded, the directory sync did not), in which case it

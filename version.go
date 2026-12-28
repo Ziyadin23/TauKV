@@ -27,12 +27,14 @@ type fileMeta struct {
 	// compacting is set while a running compaction has the file as an
 	// input; guarded by DB.mu.
 	compacting bool
-	// minExpireAt tracks the earliest unix-ms expiry timestamp among
-	// KindSetWithExpiry entries in this table:
-	//   -1: unknown (table loaded from MANIFEST on Open before inspection)
-	//    0: known to contain no KindSetWithExpiry entries
-	//   >0: earliest expiry timestamp in unix milliseconds
-	minExpireAt atomic.Int64
+	// expiryDueAt is the expiry time, in unix milliseconds, with whose passing
+	// tableExpiryShare of the table has expired and active expiry rewrites it.
+	// It is 0 if that never happens and expiryUnknown for a table loaded from
+	// the manifest until active expiry has inspected it.
+	expiryDueAt atomic.Int64
+	// manyTombstones is set if tombstones make up tableExpiryShare of the
+	// table. It is valid once expiryDueAt is known.
+	manyTombstones atomic.Bool
 }
 
 func (f *fileMeta) smallestUser() []byte { return base.UserKey(f.smallest) }
