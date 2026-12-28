@@ -11,13 +11,6 @@ import (
 
 var errNoSuchKey = errors.New("no such key")
 
-// Chunk bounds for FLUSHDB / FLUSHALL delete batches: atomic for small and
-// medium databases, memory-bounded for large ones.
-const (
-	flushBatchKeys  = 4096
-	flushBatchBytes = 512 << 10
-)
-
 // cmdUnlink implements UNLINK key [key ...].
 func cmdUnlink(s *Server, w *resp.Writer, args [][]byte) {
 	n, err := s.del(args[1:])
@@ -125,7 +118,8 @@ func cmdType(s *Server, w *resp.Writer, args [][]byte) {
 }
 
 // cmdFlushDB implements FLUSHDB [ASYNC | SYNC] and FLUSHALL [ASYNC | SYNC].
-// TauKV has a single database, so both commands delete all live keys.
+// TauKV has a single database, so both commands delete all keys, and both wait
+// until they are gone, whatever the mode.
 func cmdFlushDB(s *Server, w *resp.Writer, args [][]byte) {
 	switch len(args) {
 	case 1:
@@ -140,33 +134,9 @@ func cmdFlushDB(s *Server, w *resp.Writer, args [][]byte) {
 		return
 	}
 
-	it := s.db.Scan(nil, nil)
-	defer it.Close()
-
-	var b taukv.Batch
-	var keyBytes int
-	for it.Next() {
-		k := it.Key()
-		b.Delete(k)
-		keyBytes += len(k)
-		if b.Len() >= flushBatchKeys || keyBytes >= flushBatchBytes {
-			if err := s.db.Write(&b); err != nil {
-				dbError(w, err)
-				return
-			}
-			b.Reset()
-			keyBytes = 0
-		}
-	}
-	if err := it.Err(); err != nil {
+	if err := s.db.Clear(); err != nil {
 		dbError(w, err)
 		return
-	}
-	if b.Len() > 0 {
-		if err := s.db.Write(&b); err != nil {
-			dbError(w, err)
-			return
-		}
 	}
 	w.SimpleString("OK")
 }

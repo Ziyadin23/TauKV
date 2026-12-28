@@ -134,10 +134,16 @@ func (db *DB) commitGroup(group []*pendingWrite) (int, error) {
 	if b == nil || b.count == 0 {
 		return n, nil // only updates that wrote nothing
 	}
+	return n, db.apply(b)
+}
+
+// apply logs b as one WAL record, applies it to the memtable and makes it
+// visible. Requires writeMu, and room in the memtable (makeRoomForWrite).
+func (db *DB) apply(b *Batch) error {
 	seq := db.lastSeq.Load() + 1
 	count := uint64(b.count)
 	if seq+count > base.MaxSeq {
-		return n, errors.New("taukv: sequence numbers exhausted")
+		return errors.New("taukv: sequence numbers exhausted")
 	}
 	data := b.encode(seq)
 
@@ -145,12 +151,12 @@ func (db *DB) commitGroup(group []*pendingWrite) (int, error) {
 	if err := w.Append(data); err != nil {
 		// The log may now end in a partial record; refuse further writes.
 		db.setBgErr(err)
-		return n, err
+		return err
 	}
 	if db.opts.Sync == SyncAlways {
 		if err := w.Sync(); err != nil {
 			db.setBgErr(err)
-			return n, err
+			return err
 		}
 		db.counters.walSyncs.Add(1)
 	}
@@ -158,13 +164,48 @@ func (db *DB) commitGroup(group []*pendingWrite) (int, error) {
 	if _, _, err := decodeBatch(data, func(seq uint64, kind base.Kind, key, value []byte) {
 		mem.Add(seq, kind, key, value)
 	}); err != nil {
-		return n, err
+		return err
 	}
 	// Publishing lastSeq makes the whole group visible at once.
 	db.lastSeq.Store(seq + count - 1)
 	db.counters.userBytes.Add(int64(len(data) - batchHeaderLen))
 	db.counters.walBytes.Add(int64(len(data) + wal.HeaderLen))
-	return n, nil
+	return nil
+}
+
+// clearChunkBytes is the size of the batches in which Clear deletes keys.
+const clearChunkBytes = 1 << 20
+
+// Clear deletes every key. No other write comes between the deletions: what
+// was written before Clear is gone when it returns, and what is written during
+// it takes effect afterwards. It takes time proportional to the number of keys
+// and holds up all writes meanwhile. As with Delete, compactions free the disk
+// space later.
+//
+// The keys are deleted in batches of about 1 MiB, in ascending order. Readers,
+// and a database reopened after a crash or an error, may find only some of
+// them deleted.
+func (db *DB) Clear() error {
+	db.writeMu.Lock()
+	defer db.writeMu.Unlock()
+	it := db.Scan(nil, nil) // sees every write, as we hold writeMu
+	defer it.Close()
+	var b Batch
+	for more := it.Next(); more; {
+		b.Delete(it.Key())
+		more = it.Next()
+		if more && b.size() < clearChunkBytes {
+			continue
+		}
+		if err := db.makeRoomForWrite(); err != nil {
+			return err
+		}
+		if err := db.apply(&b); err != nil {
+			return err
+		}
+		b.Reset()
+	}
+	return it.Err()
 }
 
 // combine runs the updates of a group in queue order and concatenates the

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"strings"
@@ -393,7 +394,7 @@ func TestFlushDBAndFlushAll(t *testing.T) {
 		t.Fatalf("keep was lost after failed flush: %s", got)
 	}
 
-	// Large DB spanning multiple delete batches by key count (> flushBatchKeys = 4096).
+	// Large DB spanning multiple delete batches by key count.
 	const numKeys = 5500
 	var b taukv.Batch
 	for i := range numKeys {
@@ -423,8 +424,8 @@ func TestFlushDBAndFlushAll(t *testing.T) {
 		t.Fatalf("KEYS * after FLUSHDB = %s, want []", got)
 	}
 
-	// Large DB spanning multiple delete batches by key byte size (> flushBatchBytes = 512 KiB).
-	const bigKeyCount = 700
+	// Large DB spanning multiple delete batches by key byte size.
+	const bigKeyCount = 1500
 	pad := strings.Repeat("x", 1024)
 	b.Reset()
 	for i := range bigKeyCount {
@@ -455,5 +456,34 @@ func TestFlushDBAndFlushAll(t *testing.T) {
 	c.send("FLUSHDB", "SYNC")
 	if rep := c.read(); rep.Type != '+' || rep.Str != "OK" {
 		t.Errorf("FLUSHDB SYNC reply = (type=%q, str=%q), want '+' OK", rep.Type, rep.Str)
+	}
+}
+
+// TestFlushAllAgainstRename moves values across the key space while FLUSHALL
+// runs. None of them may survive it under another name.
+func TestFlushAllAgainstRename(t *testing.T) {
+	ts := startServer(t, Config{})
+	c, mover := dial(t, ts.addr), dial(t, ts.addr)
+	for round := range 10 {
+		var b taukv.Batch
+		for i := range 3000 {
+			b.Put([]byte(fmt.Sprintf("k%05d", i)), []byte("v"))
+		}
+		b.Put([]byte("zz-old"), []byte("old"))
+		if err := ts.db.Write(&b); err != nil {
+			t.Fatal(err)
+		}
+		c.send("FLUSHALL")
+		time.Sleep(time.Duration(round) * 150 * time.Microsecond)
+		mover.send("RENAME", "zz-old", "a-new")
+		if got := c.read().String(); got != "OK" {
+			t.Fatalf("FLUSHALL = %s", got)
+		}
+		if got := mover.read().String(); got != "OK" && got != "ERR(ERR no such key)" {
+			t.Fatalf("RENAME = %s", got)
+		}
+		if _, err := ts.db.Get([]byte("a-new")); !errors.Is(err, taukv.ErrNotFound) {
+			t.Fatalf("round %d: a value from before FLUSHALL survived: %v", round, err)
+		}
 	}
 }
