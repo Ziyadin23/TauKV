@@ -61,8 +61,8 @@ Server flags:
 | `-password` | `""` | require `AUTH` password (falls back to `TAUKV_PASSWORD` env var) |
 | `-tls-cert` | `""` | path to PEM-encoded TLS certificate file (requires `-tls-key`) |
 | `-tls-key` | `""` | path to PEM-encoded TLS private key file (requires `-tls-cert`) |
-| `-idle-timeout` | `0` | close idle client connections after this duration (`0` disables) |
-| `-read-timeout` | `0` | maximum duration to read a client command (`0` disables) |
+| `-idle-timeout` | `0` | close connections that send no command for this duration (`0` disables) |
+| `-read-timeout` | `0` | maximum duration to read a command, from its first byte (`0` disables) |
 | `-write-timeout` | `0` | maximum duration to flush replies to a client (`0` disables) |
 
 ### redis-cli
@@ -124,15 +124,14 @@ value, expireAt, err := db.GetWithExpiry(key) // zero expireAt: never expires
 
 `Batch` and `Tx` have `PutWithExpiry` too. Where TauKV differs from Redis:
 
-- **Active expiry.** An expired key is invisible to every read at once. In the
-  background, a periodic check controlled by `Options.ExpiryCheckInterval` /
-  `-expiry-check-interval` (default `1s`; negative disables it) rotates an
-  active memtable holding expired entries when the flush queue is idle and
-  triggers expiry-driven compaction for SSTables whose earliest expiry time has
-  passed (including in-place compaction at L6). Reopened SSTables have their
-  expiry metadata discovered lazily in the background without changing the
-  on-disk format. `DBSIZE` counts only live keys, whereas Redis also counts
-  expired keys it has not deleted yet.
+- **Active expiry.** An expired key is invisible to every read at once; its
+  space is freed in the background. A periodic check, set by
+  `Options.ExpiryCheckInterval` / `-expiry-check-interval` (default `1s`;
+  negative disables it), rewrites an SSTable once about a quarter of it has
+  expired, and flushes an idle memtable that is mostly expired. Smaller amounts
+  of expired data stay until an ordinary compaction, as freeing them would cost
+  more I/O than it is worth. `DBSIZE` counts only live keys, whereas Redis also
+  counts expired keys it has not deleted yet.
 - **The clock is the machine's.** Expiry times are absolute wall-clock times
   in unix milliseconds, as Redis persists them. If the clock is set forward,
   keys expire early, and compaction may remove them for good. If it is set
@@ -364,7 +363,8 @@ Each important decision is recorded with its alternatives in
 - `DB.Update`, which read-modify-write commands use, runs its function while
   writes are held up, so one that reads from disk delays every writer.
 - `DBSIZE`, `KEYS` and `FLUSHDB`/`FLUSHALL` scan every key (O(n));
-  `DEL`/`UNLINK`/`EXISTS` counts are computed with a lookup per key.
+  `DEL`/`UNLINK`/`EXISTS` counts are computed with a lookup per key. A flush
+  holds up all writes until it is done.
 - `SCAN` cursors are kept in a server-side table of the 10,000 most recent; an
   older cursor returns an error.
 - Data blocks are neither compressed nor prefix-encoded.

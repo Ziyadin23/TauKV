@@ -98,28 +98,29 @@
     that use expiry cannot be read by v0.2.
 
 - Roadmap and hardening:
-  - Sharded LRU block cache (D36): `internal/cache` partitions capacity across
-    up to 64 power-of-2 shards (falling back to 1 shard for tiny capacities)
-    with an intrusive doubly-linked list and cache-line padding to cut
-    read-path lock contention.
+  - Sharded LRU block cache (D36): `internal/cache` divides its keys over up to
+    64 shards with an intrusive doubly-linked list and cache-line padding to
+    cut read-path lock contention. The shards share one capacity, so blocks of
+    any size up to all of it are cached.
   - Explicit snapshots (D37): `DB.NewSnapshot()` returns a concurrent-safe
     `*Snapshot` (`Get`, `GetWithExpiry`, `Scan`, `Close`) pinning the read
     state, sequence number and frozen expiry clock. Server `MGET` and `EXISTS`
     now read atomically from a snapshot.
   - Active key expiry (D38): background `expiryLoop` controlled by
-    `Options.ExpiryCheckInterval` (default `1s`; negative disables) tracks
-    in-memory per-table and active-memtable earliest expiry timestamps,
-    lazily discovers reopened tables, rotates expired active memtables when
-    idle, and triggers expiry-driven compaction including in-place L6
-    compaction with zero on-disk format changes. Adds `Stats.ExpiryCompactions`
-    and `Stats.ExpiredKeysReclaimed` (also exposed in `INFO`).
+    `Options.ExpiryCheckInterval` (default `1s`; negative disables) rewrites
+    tables in place once a quarter of their bytes has expired and flushes idle
+    memtables that are mostly expired, with zero on-disk format changes.
+    Failures of this optional work are retried and do not stop the database.
+    Adds `Stats.ExpiryCompactions` and `Stats.ExpiredKeysReclaimed` (also
+    exposed in `INFO`).
   - Pipelined expiring writes: the server now batches pipelined runs of
     unconditional `SET` (`EX`/`PX`/`EXAT`/`PXAT`), `SETEX` and `PSETEX`
     alongside plain `SET` into a single atomic `Batch`.
   - Additional Redis commands: `UNLINK`, `RENAME`, `RENAMENX`, `KEYS`, `TYPE`,
-    `FLUSHDB` and `FLUSHALL`.
+    `FLUSHDB` and `FLUSHALL`, the last two on top of `DB.Clear` (D40).
   - Server hardening (D39): optional `AUTH` password protection (`-password` /
-    `TAUKV_PASSWORD`, constant-time comparison), stdlib TLS 1.2+ listener
+    `TAUKV_PASSWORD`, constant-time comparison, small command limits before
+    authentication), stdlib TLS 1.2+ listener
     (`-tls-cert`, `-tls-key`), and per-client `-idle-timeout`, `-read-timeout`
     and `-write-timeout` that yield cleanly to graceful shutdown.
   - Server CLI tuning flags: exposed `-block-size`, `-max-frozen-memtables`,
