@@ -88,9 +88,9 @@ func TestNewAutoShards(t *testing.T) {
 		{2 * minShardCapacity, 2},
 		{4 * minShardCapacity, 4},
 		{8 * minShardCapacity, 8},
-		{1 << 20, 64},  // 1 MiB -> 64 shards of 16 KiB
-		{8 << 20, 64},  // 8 MiB -> 64 shards of 128 KiB
-		{64 << 20, 64}, // 64 MiB -> 64 shards of 1 MiB
+		{1 << 20, 8},
+		{8 << 20, 64},
+		{64 << 20, 64},
 	}
 	for _, tc := range cases {
 		c := New(tc.capacity)
@@ -100,17 +100,10 @@ func TestNewAutoShards(t *testing.T) {
 		if len(c.shards) != tc.wantShards {
 			t.Errorf("New(%d) shards = %d, want %d", tc.capacity, len(c.shards), tc.wantShards)
 		}
-		var sum int64
-		for i := range c.shards {
-			sum += c.shards[i].capacity
-		}
-		if sum != tc.capacity {
-			t.Errorf("New(%d) total shard capacity = %d, want %d", tc.capacity, sum, tc.capacity)
-		}
 	}
 }
 
-func TestNewShardedNormalizationAndCapacity(t *testing.T) {
+func TestNewShardedNormalization(t *testing.T) {
 	cases := []struct {
 		requested int
 		want      int
@@ -138,51 +131,11 @@ func TestNewShardedNormalizationAndCapacity(t *testing.T) {
 		if c.shardMask != uint64(tc.want-1) {
 			t.Errorf("NewSharded(%d, %d) mask = %d, want %d", capacity, tc.requested, c.shardMask, tc.want-1)
 		}
-		var sum int64
-		base := capacity / int64(tc.want)
-		rem := capacity % int64(tc.want)
-		for i := range c.shards {
-			wantCap := base
-			if int64(i) < rem {
-				wantCap++
-			}
-			if c.shards[i].capacity != wantCap {
-				t.Errorf("shard %d cap = %d, want %d", i, c.shards[i].capacity, wantCap)
-			}
-			sum += c.shards[i].capacity
-		}
-		if sum != capacity {
-			t.Errorf("sum of shard capacities = %d, want %d", sum, capacity)
-		}
-	}
-
-	// Capacity smaller than shard count: first remainder shards get 1 byte, rest get 0.
-	tiny := NewSharded(2, 4)
-	for i := 0; i < 4; i++ {
-		want := int64(0)
-		if i < 2 {
-			want = 1
-		}
-		if tiny.shards[i].capacity != want {
-			t.Fatalf("tiny shard %d cap = %d, want %d", i, tiny.shards[i].capacity, want)
-		}
-	}
-	// Find a key landing in a zero-capacity shard and verify even empty values are not stored.
-	for off := uint64(0); off < 1000; off++ {
-		k := Key{FileNum: 1, Offset: off}
-		if tiny.shardFor(k).capacity == 0 {
-			tiny.Put(k, []byte{})
-			if _, ok := tiny.Get(k); ok {
-				t.Fatal("zero-capacity shard must not store empty entry")
-			}
-			break
-		}
 	}
 }
 
-func TestShardedEvictionPerShard(t *testing.T) {
-	// 16 shards, each with capacity 30.
-	c := NewSharded(16*30, 16)
+func TestShardedEvictsOwnShardFirst(t *testing.T) {
+	c := NewSharded(60, 16)
 
 	// Collect 4 keys that hash to shard 0 and 1 key that hashes to a different shard.
 	var sameShard []Key
@@ -235,11 +188,7 @@ func TestShardedSizeNeverExceedsCapacity(t *testing.T) {
 			t.Fatalf("after put %d: size %d exceeds capacity %d", i, sz, capacity)
 		}
 	}
-	for i := range c.shards {
-		if c.shards[i].used > c.shards[i].capacity {
-			t.Fatalf("shard %d used %d > capacity %d", i, c.shards[i].used, c.shards[i].capacity)
-		}
-	}
+	checkUsed(t, c)
 }
 
 func TestShardedUniformDistribution(t *testing.T) {
@@ -291,7 +240,7 @@ func TestShardedUniformDistribution(t *testing.T) {
 }
 
 func TestShardedReplaceExistingKey(t *testing.T) {
-	c := NewSharded(8*30, 8)
+	c := NewSharded(30, 8)
 	// Find two keys in the same shard.
 	k1 := Key{FileNum: 1, Offset: 0}
 	target := hashKey(k1) & c.shardMask
@@ -334,29 +283,95 @@ func TestShardedReplaceExistingKey(t *testing.T) {
 	}
 }
 
-func TestShardedOversizedEntry(t *testing.T) {
-	// Total capacity 320, 16 shards -> 20 bytes per shard.
-	c := NewSharded(320, 16)
-	k := Key{FileNum: 1, Offset: 4096}
+// checkUsed verifies that the size counter matches the values held.
+func checkUsed(t *testing.T, c *Cache) {
+	t.Helper()
+	var sum int64
+	for i := range c.shards {
+		s := &c.shards[i]
+		n := 0
+		for e := s.head; e != nil; e = e.next {
+			sum += int64(len(e.value))
+			n++
+		}
+		if n != len(s.items) {
+			t.Fatalf("shard %d lists %d entries but maps %d", i, n, len(s.items))
+		}
+	}
+	if sum != c.Size() {
+		t.Fatalf("values hold %d bytes, Size = %d", sum, c.Size())
+	}
+}
 
-	// Entry of 25 bytes is < total capacity (320) but > shard capacity (20): must be ignored.
-	c.Put(k, make([]byte, 25))
-	if _, ok := c.Get(k); ok {
-		t.Fatal("entry larger than shard capacity must not be cached")
+// TestLargeValues checks that a value may be larger than an even share of the
+// cache for each shard, up to the whole capacity.
+func TestLargeValues(t *testing.T) {
+	for _, tc := range []struct{ capacity, size int64 }{
+		{8 << 20, 200 << 10}, // the library's default cache
+		{64 << 20, 2 << 20},  // the server's default cache
+		{1 << 20, 32 << 10},  // a small cache with large blocks
+		{64 << 20, 64 << 20}, // exactly the capacity
+	} {
+		c := New(tc.capacity)
+		small := Key{FileNum: 1, Offset: 1}
+		c.Put(small, make([]byte, 100))
+		k := Key{FileNum: 2, Offset: 4096}
+		c.Put(k, make([]byte, tc.size))
+		if _, ok := c.Get(k); !ok {
+			t.Errorf("a value of %d bytes is not cached in %d bytes", tc.size, tc.capacity)
+		}
+		if _, ok := c.Get(small); !ok && tc.size+100 <= tc.capacity {
+			t.Errorf("a value of %d bytes evicted another although %d bytes hold both", tc.size, tc.capacity)
+		}
+		c.Put(Key{FileNum: 3}, make([]byte, tc.capacity+1))
+		if _, ok := c.Get(k); !ok {
+			t.Error("a value larger than the cache evicted others")
+		}
+		if c.Size() > tc.capacity {
+			t.Errorf("size %d exceeds capacity %d", c.Size(), tc.capacity)
+		}
+		checkUsed(t, c)
 	}
-	if c.Size() != 0 {
-		t.Fatalf("size = %d, want 0", c.Size())
-	}
+}
 
-	// Insert a valid 10-byte entry, then attempt an oversized replacement: existing entry remains.
-	orig := []byte("0123456789")
-	c.Put(k, orig)
-	c.Put(k, make([]byte, 21))
-	if v, ok := c.Get(k); !ok || !bytes.Equal(v, orig) {
-		t.Fatalf("oversized put must leave existing entry intact; got %q, %v", v, ok)
+// TestSmallCacheIsFilled checks that a cache of a few large blocks spread
+// over several shards is filled, not limited to one block per shard.
+func TestSmallCacheIsFilled(t *testing.T) {
+	const block = 32 << 10
+	c := New(1 << 20)
+	for i := range uint64(200) {
+		c.Put(Key{FileNum: 1, Offset: i * block}, make([]byte, block))
 	}
-	if c.Size() != 10 {
-		t.Fatalf("size = %d, want 10", c.Size())
+	if c.Size() != 1<<20 {
+		t.Fatalf("size = %d, want the full %d", c.Size(), 1<<20)
+	}
+	checkUsed(t, c)
+}
+
+// TestConcurrentLargePuts has goroutines compete for a cache that holds only a
+// few of their values.
+func TestConcurrentLargePuts(t *testing.T) {
+	const capacity = 100
+	c := NewSharded(capacity, 8)
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			for i := range 5000 {
+				k := Key{FileNum: uint64(g % 3), Offset: uint64(i % 20)}
+				c.Put(k, make([]byte, 1+(i*7+g)%capacity))
+				c.Get(k)
+			}
+		})
+	}
+	wg.Wait()
+	if c.Size() > capacity {
+		t.Fatalf("size %d exceeds capacity %d", c.Size(), capacity)
+	}
+	checkUsed(t, c)
+	k := Key{FileNum: 9}
+	c.Put(k, make([]byte, capacity))
+	if _, ok := c.Get(k); !ok || c.Size() != capacity {
+		t.Fatalf("cache unusable after contention: hit=%v size=%d", ok, c.Size())
 	}
 }
 
