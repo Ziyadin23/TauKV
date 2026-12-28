@@ -2,15 +2,36 @@
 package fsutil
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 )
 
-// WriteFileAtomic replaces path with data: it writes a temporary file, syncs
-// it, renames it over path and syncs the directory.
+// ErrUnchanged is matched by the errors of WriteFileAtomic after which path is
+// certain to be as it was. After any other error it may have been replaced.
+var ErrUnchanged = errors.New("file unchanged")
+
+type unchangedError struct{ error }
+
+func (e unchangedError) Unwrap() error        { return e.error }
+func (e unchangedError) Is(target error) bool { return target == ErrUnchanged }
+
+// WriteFileAtomic replaces the file at path with data so that a crash leaves
+// either the old or the new contents: it writes and syncs a temporary file,
+// renames it over path and syncs the directory.
 func WriteFileAtomic(path string, data []byte) error {
 	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err := writeSynced(tmp, data); err != nil {
+		return unchangedError{err}
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return unchangedError{err}
+	}
+	return SyncDir(filepath.Dir(path))
+}
+
+func writeSynced(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		return err
 	}
@@ -22,11 +43,5 @@ func WriteFileAtomic(path string, data []byte) error {
 		f.Close()
 		return err
 	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	return SyncDir(filepath.Dir(path))
+	return f.Close()
 }

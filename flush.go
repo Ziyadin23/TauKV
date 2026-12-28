@@ -3,6 +3,7 @@ package taukv
 import (
 	"bytes"
 	"os"
+	"time"
 
 	"github.com/Ziyadin23/TauKV/internal/base"
 	"github.com/Ziyadin23/TauKV/internal/memtable"
@@ -30,17 +31,37 @@ func (db *DB) flushLoop() {
 		if h := db.opts.testFlushHook; h != nil {
 			h()
 		}
-		if err := db.flush(oldest.mem, oldest.logNum, oldest.walClosed); err != nil {
+		err := db.flush(oldest)
+		if err != nil && oldest.expiry && !maybeInstalled(err) && !db.spaceNeeded() {
+			// Active expiry froze this memtable to free space, not because a
+			// writer needs it: a brief failure must not stop the database.
+			select {
+			case <-db.stop:
+				return // the WAL still has the data
+			case <-time.After(min(db.opts.ExpiryCheckInterval, time.Second)):
+				continue
+			}
+		}
+		if err != nil {
 			db.setBgErr(err)
 			return
 		}
 	}
 }
 
+// spaceNeeded reports whether writers have filled another memtable, so that
+// they are, or soon will be, waiting for a flush.
+func (db *DB) spaceNeeded() bool {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	return len(db.frozen) > 1 || db.mem.ApproximateSize() >= db.opts.MemtableSize
+}
+
 // flush writes imm, the oldest frozen memtable, to a new L0 table, records it
-// in the manifest, removes it from the queue and deletes its WAL.
-func (db *DB) flush(imm *memtable.Memtable, immLog uint64, walClosed <-chan struct{}) error {
-	f, err := db.writeLevel0Table(imm)
+// in the manifest, removes it from the queue and deletes its WAL. Unless it
+// fails with an installError, a failure changes nothing.
+func (db *DB) flush(imm frozenMemtable) error {
+	f, err := db.writeLevel0Table(imm.mem)
 	if err != nil {
 		return err
 	}
@@ -59,11 +80,14 @@ func (db *DB) flush(imm *memtable.Memtable, immLog uint64, walClosed <-chan stru
 	edit.logNumber = logNum
 	if err := db.logAndApply(&edit, func() { db.frozen = db.frozen[1:] }); err != nil {
 		f.reader.Close()
+		if !maybeInstalled(err) {
+			removeFile(f.path)
+		}
 		return err
 	}
 	db.counters.flushes.Add(1)
-	<-walClosed // an open file cannot be deleted on every platform
-	removeFile(logFileName(db.dir, immLog))
+	<-imm.walClosed // an open file cannot be deleted on every platform
+	removeFile(logFileName(db.dir, imm.logNum))
 	return nil
 }
 
@@ -77,22 +101,15 @@ func (db *DB) writeLevel0Table(mem *memtable.Memtable) (*fileMeta, error) {
 		return nil, err
 	}
 	it := mem.NewIterator()
-	var (
-		lastUser    []byte
-		minExpireAt int64
-	)
+	var lastUser []byte
+	var profile expiryProfile
 	for it.First(); it.Valid(); it.Next() {
 		ukey := base.UserKey(it.Key())
 		if lastUser != nil && bytes.Equal(ukey, lastUser) {
 			continue
 		}
 		lastUser = ukey
-		_, kind := base.DecodeTrailer(it.Key())
-		if kind == base.KindSetWithExpiry {
-			if expireAt, _, ok := base.SplitExpiry(it.Value()); ok {
-				minExpireAt = updateMinExpire(minExpireAt, expireAt)
-			}
-		}
+		profile.add(it.Key(), it.Value())
 		if err := w.Add(it.Key(), it.Value()); err != nil {
 			w.Abort()
 			return nil, err
@@ -105,9 +122,10 @@ func (db *DB) writeLevel0Table(mem *memtable.Memtable) (*fileMeta, error) {
 	db.counters.flushBytes.Add(int64(meta.Size))
 	f, err := db.openTable(num, meta.Size, meta.Smallest, meta.Largest)
 	if err != nil {
+		removeFile(tableFileName(db.dir, num))
 		return nil, err
 	}
-	f.minExpireAt.Store(minExpireAt)
+	profile.setTable(f)
 	return f, nil
 }
 

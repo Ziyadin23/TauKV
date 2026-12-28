@@ -56,6 +56,7 @@ func TestActiveExpiryMemtable(t *testing.T) {
 	clk := newTestClock()
 	opts := clk.options(&Options{
 		Sync:                SyncOff,
+		MemtableSize:        64 << 10,
 		L0CompactionTrigger: 100,
 		ExpiryCheckInterval: 10 * time.Millisecond,
 	})
@@ -181,7 +182,7 @@ func TestActiveExpiryColdSSTables(t *testing.T) {
 				t.Fatalf("expiry compaction looped while no keys expired: %d -> %d", afterFirst.ExpiryCompactions, got)
 			}
 
-			// Now expire live-ttl as well; perm must stay intact and minExpireAt becomes 0.
+			// Now expire live-ttl as well; perm must stay intact and nothing is due any more.
 			clk.advance(10_000)
 			waitUntil(t, 5*time.Second, fmt.Sprintf("%s second expiry compaction", tc.name), func() bool {
 				s := db.Stats()
@@ -239,7 +240,7 @@ func TestActiveExpiryAfterReopen(t *testing.T) {
 	dir := t.TempDir()
 
 	// Create SSTables on disk with compaction disabled so they are loaded from
-	// MANIFEST (minExpireAt == -1) on reopen.
+	// MANIFEST (expiryDueAt == expiryUnknown) on reopen.
 	prepOpts := clk.options(&Options{
 		Sync:              SyncOff,
 		DisableCompaction: true,
@@ -337,14 +338,14 @@ func TestActiveExpiryNoResurrection(t *testing.T) {
 		t.Fatalf("L1 entries of k = %v, want [KindDelete]", got)
 	}
 
-	// Tombstone table has minExpireAt == 0, so it must not loop expiry compactions.
+	// A table of tombstones is never due, so it must not loop expiry compactions.
 	afterL0 := db.Stats().ExpiryCompactions
 	time.Sleep(80 * time.Millisecond)
 	if got := db.Stats().ExpiryCompactions; got != afterL0 {
 		t.Fatalf("tombstone table re-triggered expiry compaction: %d -> %d", afterL0, got)
 	}
 
-	// Also verify L1 -> L2 expiry compaction does not resurrect an L3 value.
+	// Also verify that rewriting L1 in place does not resurrect an L3 value.
 	if err := db.Put([]byte("k2"), []byte("old-l3")); err != nil {
 		t.Fatal(err)
 	}
@@ -365,8 +366,8 @@ func TestActiveExpiryNoResurrection(t *testing.T) {
 	waitForCompactions(t, db)
 
 	mustNotFound(t, db, "k2")
-	if got := entriesAt(t, db, 2, "k2"); len(got) != 1 || got[0] != base.KindDelete {
-		t.Fatalf("L2 entries of k2 = %v, want [KindDelete]", got)
+	if got := entriesAt(t, db, 1, "k2"); len(got) != 1 || got[0] != base.KindDelete {
+		t.Fatalf("L1 entries of k2 = %v, want [KindDelete]", got)
 	}
 }
 
@@ -412,9 +413,9 @@ func TestActiveExpiryDisabled(t *testing.T) {
 func TestConflictsInPlaceL6(t *testing.T) {
 	l6 := numLevels - 1
 	l5ToL6 := newCompaction(l6-1, []*fileMeta{fakeFile(1, 1, "a", "f")}, []*fileMeta{fakeFile(2, 1, "b", "h")})
-	l6Overlap := newCompactionWithOutput(l6, l6, true, []*fileMeta{fakeFile(3, 1, "g", "k")}, nil)
-	l6Disjoint := newCompactionWithOutput(l6, l6, true, []*fileMeta{fakeFile(4, 1, "m", "z")}, nil)
-	l6Overlap2 := newCompactionWithOutput(l6, l6, true, []*fileMeta{fakeFile(5, 1, "j", "n")}, nil)
+	l6Overlap := newExpiryCompaction(l6, l6, []*fileMeta{fakeFile(3, 1, "g", "k")}, nil)
+	l6Disjoint := newExpiryCompaction(l6, l6, []*fileMeta{fakeFile(4, 1, "m", "z")}, nil)
+	l6Overlap2 := newExpiryCompaction(l6, l6, []*fileMeta{fakeFile(5, 1, "j", "n")}, nil)
 
 	if !conflicts(l5ToL6, l6Overlap) || !conflicts(l6Overlap, l5ToL6) {
 		t.Fatalf("expected L5->L6 and overlapping L6->L6 to conflict")

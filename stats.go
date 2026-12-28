@@ -42,8 +42,7 @@ type Stats struct {
 
 	Flushes     int64
 	Compactions int64
-	// ExpiryCompactions counts compactions triggered specifically to reclaim
-	// expired keys.
+	// ExpiryCompactions counts the compactions made by active expiry.
 	ExpiryCompactions int64
 	// ExpiredKeysReclaimed counts expired entries stripped during compactions.
 	ExpiredKeysReclaimed int64
