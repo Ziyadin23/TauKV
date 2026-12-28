@@ -46,12 +46,21 @@ func protoErr(format string, args ...any) error {
 
 // Reader reads commands from a connection.
 type Reader struct {
-	br *bufio.Reader
+	br      *bufio.Reader
+	maxArgs int64 // arguments per command
+	maxBulk int64 // bytes per argument
 }
 
 // NewReader returns a Reader with a 64 KiB buffer.
 func NewReader(r io.Reader) *Reader {
-	return &Reader{br: bufio.NewReaderSize(r, 64<<10)}
+	return &Reader{br: bufio.NewReaderSize(r, 64<<10), maxArgs: MaxArgs, maxBulk: MaxBulkLen}
+}
+
+// SetLimits changes how many arguments a command may have, and how long each
+// may be, from MaxArgs and MaxBulkLen. They apply to the commands not yet read.
+// Inline commands are limited by MaxInlineLen only.
+func (r *Reader) SetLimits(maxArgs, maxBulk int64) {
+	r.maxArgs, r.maxBulk = maxArgs, maxBulk
 }
 
 // Buffered returns the number of bytes already read from the connection but
@@ -84,7 +93,7 @@ func (r *Reader) CommandBuffered() bool {
 		if !done {
 			return false
 		}
-		if !ok || n > MaxArgs {
+		if !ok || n > r.maxArgs {
 			return true
 		}
 		buf = rest
@@ -97,7 +106,7 @@ func (r *Reader) CommandBuffered() bool {
 			if !done {
 				return false
 			}
-			if !ok || size > budget {
+			if !ok || size > r.maxBulk || size > budget {
 				return true
 			}
 			if int64(len(rest)) < size+2 {
@@ -182,7 +191,7 @@ func (r *Reader) ReadCommand() ([][]byte, error) {
 			return nil, err
 		}
 		n, ok := parseInt(line[1:])
-		if !ok || n > MaxArgs {
+		if !ok || n > r.maxArgs {
 			return nil, protoErr("invalid multibulk length")
 		}
 		if n <= 0 {
@@ -216,7 +225,7 @@ func (r *Reader) readBulk(budget int64) ([]byte, error) {
 		return nil, protoErr("expected '$', got '%s'", printable(line))
 	}
 	n, ok := parseInt(line[1:])
-	if !ok || n < 0 || n > MaxBulkLen {
+	if !ok || n < 0 || n > r.maxBulk {
 		return nil, protoErr("invalid bulk length")
 	}
 	if n > budget {

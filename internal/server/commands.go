@@ -85,10 +85,6 @@ func (s *Server) exec(w *resp.Writer, args [][]byte, authed *bool) (quit bool) {
 		w.SimpleString("OK")
 		return true
 	}
-	if !*authed && name != "auth" {
-		w.Error(errNoAuth)
-		return false
-	}
 	cmd, ok := commands[name]
 	if !ok {
 		w.Error(fmt.Sprintf("ERR unknown command '%.64s', with args beginning with: %s", args[0], argPreview(args[1:])))
@@ -96,6 +92,13 @@ func (s *Server) exec(w *resp.Writer, args [][]byte, authed *bool) (quit bool) {
 	}
 	if (cmd.arity > 0 && len(args) != cmd.arity) || (cmd.arity < 0 && len(args) < -cmd.arity) {
 		w.Error(fmt.Sprintf("ERR wrong number of arguments for '%s' command", name))
+		return false
+	}
+	// As in Redis, unknown commands and wrong arities are reported before
+	// missing authentication: clients that open with HELLO rely on it to fall
+	// back to AUTH.
+	if !*authed && name != "auth" {
+		w.Error(errNoAuth)
 		return false
 	}
 	if name == "auth" {

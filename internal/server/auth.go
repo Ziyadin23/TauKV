@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 
 	"github.com/Ziyadin23/TauKV/internal/resp"
@@ -14,6 +15,13 @@ const (
 )
 
 var defaultUsername = []byte("default")
+
+// Limits on the commands of a client that has not authenticated, as in Redis,
+// so that it cannot make the server buffer much.
+const (
+	unauthMaxArgs = 10
+	unauthMaxBulk = 16 << 10
+)
 
 func cmdAuth(s *Server, w *resp.Writer, args [][]byte) {
 	s.authenticate(w, args)
@@ -39,7 +47,9 @@ func (s *Server) authenticate(w *resp.Writer, args [][]byte) bool {
 		userOK = subtle.ConstantTimeCompare(args[1], defaultUsername)
 		pass = args[2]
 	}
-	passOK := subtle.ConstantTimeCompare(pass, []byte(s.cfg.Password))
+	// Comparing digests hides the length of the password as well.
+	got := sha256.Sum256(pass)
+	passOK := subtle.ConstantTimeCompare(got[:], s.passwordSum[:])
 	if (userOK & passOK) == 1 {
 		w.SimpleString("OK")
 		return true

@@ -260,6 +260,36 @@ func TestCommandBuffered(t *testing.T) {
 	}
 }
 
+// TestSetLimits checks that ReadCommand and CommandBuffered agree on changed
+// limits, and that both can be raised again.
+func TestSetLimits(t *testing.T) {
+	small := "*2\r\n$4\r\nECHO\r\n$5\r\nhello\r\n"
+	for _, input := range []string{
+		"*3\r\n",                     // too many arguments
+		"*2\r\n$4\r\nECHO\r\n$6\r\n", // too long an argument
+	} {
+		r := NewReader(strings.NewReader(small + input))
+		r.SetLimits(2, 5)
+		if _, err := r.ReadCommand(); err != nil {
+			t.Fatalf("command within the limits: %v", err)
+		}
+		if !r.CommandBuffered() {
+			t.Errorf("%q: CommandBuffered waits for a command that will be refused", input)
+		}
+		var pe *ProtocolError
+		if _, err := r.ReadCommand(); !errors.As(err, &pe) {
+			t.Errorf("%q: err = %v, want a ProtocolError", input, err)
+		}
+	}
+	r := NewReader(strings.NewReader(small + "*3\r\n$4\r\nMGET\r\n$6\r\nabcdef\r\n$1\r\nb\r\n"))
+	r.SetLimits(2, 5)
+	r.ReadCommand()
+	r.SetLimits(MaxArgs, MaxBulkLen)
+	if args, err := r.ReadCommand(); err != nil || len(args) != 3 {
+		t.Fatalf("after raising the limits: %q, %v", args, err)
+	}
+}
+
 func TestCommandBufferedDoesNotAllocate(t *testing.T) {
 	in := "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$100\r\n" + strings.Repeat("v", 100) + "\r\n"
 	r := NewReader(strings.NewReader(in))

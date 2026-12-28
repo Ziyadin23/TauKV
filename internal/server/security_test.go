@@ -33,10 +33,23 @@ func TestAuth(t *testing.T) {
 			{"GET", "k"},
 			{"SET", "k", "v"},
 			{"SETEX", "k", "60", "v"},
-			{"UNKNOWNCMD", "a"},
 		} {
 			if got := c.do(args...); got != wantNoAuth {
 				t.Fatalf("unauthenticated %v = %s, want %s", args, got, wantNoAuth)
+			}
+		}
+
+		// As in Redis, these errors come first. Clients that open with HELLO
+		// need the first one to fall back to AUTH.
+		for _, tc := range []struct {
+			args []string
+			want string
+		}{
+			{[]string{"HELLO", "3", "AUTH", "default", "secret"}, "ERR(ERR unknown command 'HELLO', with args beginning with: '3' 'AUTH' 'default' 'secret' )"},
+			{[]string{"GET"}, "ERR(ERR wrong number of arguments for 'get' command)"},
+		} {
+			if got := c.do(tc.args...); got != tc.want {
+				t.Fatalf("unauthenticated %v = %s, want %s", tc.args, got, tc.want)
 			}
 		}
 
@@ -67,6 +80,8 @@ func TestAuth(t *testing.T) {
 			{"AUTH", "wronguser", "secret"},
 			{"AUTH", "default", "wrong"},
 			{"AUTH", "DEFAULT", "secret"},
+			{"AUTH", ""},
+			{"AUTH", "secret2"},
 		} {
 			if got := c.do(args...); got != wantWrongPass {
 				t.Fatalf("%v = %s, want %s", args, got, wantWrongPass)
