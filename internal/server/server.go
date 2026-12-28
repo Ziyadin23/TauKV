@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
@@ -36,11 +37,11 @@ type Config struct {
 	// TLSConfig, when non-nil, wraps the listener passed to Serve with TLS.
 	// MinVersion defaults to tls.VersionTLS12 if unset.
 	TLSConfig *tls.Config
-	// IdleTimeout is the maximum time waiting for the next command between
-	// requests. Zero disables the timeout.
+	// IdleTimeout is the maximum time to wait for the first byte of the next
+	// command. Zero disables the timeout.
 	IdleTimeout time.Duration
-	// ReadTimeout is the maximum time to read a command. Zero disables the
-	// timeout.
+	// ReadTimeout is the maximum time to read a command, from its first byte.
+	// Zero disables the timeout.
 	ReadTimeout time.Duration
 	// WriteTimeout is the maximum time to flush replies to a client. Zero
 	// disables the timeout.
@@ -53,6 +54,8 @@ type Server struct {
 	cfg     Config
 	started time.Time
 	cursors cursorTable
+	// passwordSum is the SHA-256 digest of cfg.Password.
+	passwordSum [sha256.Size]byte
 
 	mu           sync.Mutex
 	ln           net.Listener
@@ -83,6 +86,8 @@ func New(db *taukv.DB, cfg Config) *Server {
 		started: time.Now(),
 		conns:   make(map[net.Conn]struct{}),
 		cursors: cursorTable{max: 10000},
+
+		passwordSum: sha256.Sum256([]byte(cfg.Password)),
 	}
 }
 
@@ -151,7 +156,9 @@ func (s *Server) Serve(ln net.Listener) error {
 }
 
 func reject(c net.Conn) {
-	c.SetWriteDeadline(time.Now().Add(time.Second))
+	// The deadline must cover reads too: under TLS, Write first waits for the
+	// client's handshake.
+	c.SetDeadline(time.Now().Add(time.Second))
 	c.Write([]byte("-ERR max number of clients reached\r\n"))
 	c.Close()
 }
@@ -212,29 +219,57 @@ func (s *Server) setReadDeadline(c net.Conn, d time.Time) {
 	}
 }
 
-// readTimeoutReader switches from IdleTimeout to ReadTimeout once the first
-// bytes of a command arrive so a stalled partial command is bounded by
-// ReadTimeout even when IdleTimeout is longer (or vice versa).
-type readTimeoutReader struct {
-	c              net.Conn
-	srv            *Server
-	afterFirstRead time.Duration
-	deadlineSet    bool
+// timeoutReader applies IdleTimeout and ReadTimeout to the reads of a
+// connection: the idle deadline holds until the first bytes of a command
+// arrive and the read deadline from then on.
+type timeoutReader struct {
+	c       net.Conn
+	srv     *Server
+	waiting bool // for the first bytes of a command
+	armed   bool // a deadline is set
 }
 
-func (rc *readTimeoutReader) Read(p []byte) (int, error) {
-	n, err := rc.c.Read(p)
-	if n > 0 && rc.afterFirstRead > 0 {
-		d := rc.afterFirstRead
-		rc.afterFirstRead = 0
-		rc.srv.setReadDeadline(rc.c, time.Now().Add(d))
-		rc.deadlineSet = true
+func (t *timeoutReader) Read(p []byte) (int, error) {
+	n, err := t.c.Read(p)
+	if n > 0 && t.waiting {
+		t.waiting = false
+		t.arm(t.srv.cfg.ReadTimeout)
 	}
 	return n, err
 }
 
-// deadlineWriter applies WriteTimeout before every underlying write to c so
-// both explicit flushes and mid-reply buffer overflows are bounded.
+// begin starts the clock for the next command; partial says that some of it
+// has already been read.
+func (t *timeoutReader) begin(partial bool) {
+	t.waiting = !partial
+	if partial {
+		t.arm(t.srv.cfg.ReadTimeout)
+	} else {
+		t.arm(t.srv.cfg.IdleTimeout)
+	}
+}
+
+// end stops the clock once a command has been read.
+func (t *timeoutReader) end() {
+	t.waiting = false
+	t.arm(0)
+}
+
+// arm sets the read deadline d from now, or removes it if d is zero.
+func (t *timeoutReader) arm(d time.Duration) {
+	switch {
+	case d > 0:
+		t.srv.setReadDeadline(t.c, time.Now().Add(d))
+	case t.armed:
+		t.srv.setReadDeadline(t.c, time.Time{})
+	}
+	t.armed = d > 0
+}
+
+// deadlineWriter applies WriteTimeout to every underlying write to c, so that
+// both explicit flushes and mid-reply buffer overflows are bounded. It removes
+// the deadline afterwards: under TLS, reading can write too (to answer a key
+// update), and an old deadline would fail that write and break the connection.
 type deadlineWriter struct {
 	c       net.Conn
 	timeout time.Duration
@@ -242,7 +277,11 @@ type deadlineWriter struct {
 
 func (dw deadlineWriter) Write(p []byte) (int, error) {
 	dw.c.SetWriteDeadline(time.Now().Add(dw.timeout))
-	return dw.c.Write(p)
+	n, err := dw.c.Write(p)
+	if err == nil {
+		dw.c.SetWriteDeadline(time.Time{})
+	}
+	return n, err
 }
 
 func (s *Server) handle(c net.Conn) {
@@ -253,57 +292,32 @@ func (s *Server) handle(c net.Conn) {
 		s.mu.Unlock()
 		s.wg.Done()
 	}()
-	rc := &readTimeoutReader{c: c, srv: s}
-	var rawReader io.Reader = c
-	if s.cfg.IdleTimeout > 0 && s.cfg.ReadTimeout > 0 {
-		rawReader = rc
-	}
-	r := resp.NewReader(rawReader)
+	tr := &timeoutReader{c: c, srv: s}
+	r := resp.NewReader(tr)
 	var rawWriter io.Writer = c
 	if s.cfg.WriteTimeout > 0 {
 		rawWriter = deadlineWriter{c: c, timeout: s.cfg.WriteTimeout}
 	}
 	w := resp.NewWriter(rawWriter)
 	authed := s.cfg.Password == ""
+	if !authed {
+		r.SetLimits(unauthMaxArgs, unauthMaxBulk)
+	}
 	var pending [][]byte // a command read ahead while batching SETs
 	for {
 		args := pending
 		pending = nil
 		if args == nil {
-			if !r.CommandBuffered() && !s.shuttingDown.Load() {
-				var timeout time.Duration
-				rc.afterFirstRead = 0
-				if r.Buffered() == 0 {
-					if s.cfg.IdleTimeout > 0 {
-						timeout = s.cfg.IdleTimeout
-						if s.cfg.ReadTimeout > 0 {
-							rc.afterFirstRead = s.cfg.ReadTimeout
-						}
-					} else {
-						timeout = s.cfg.ReadTimeout
-					}
-				} else {
-					timeout = s.cfg.ReadTimeout
-				}
-				if timeout > 0 {
-					s.setReadDeadline(c, time.Now().Add(timeout))
-					rc.deadlineSet = true
-				} else if rc.deadlineSet {
-					s.setReadDeadline(c, time.Time{})
-					rc.deadlineSet = false
-				}
+			if !r.CommandBuffered() {
+				tr.begin(r.Buffered() > 0)
 			}
 			var err error
 			args, err = r.ReadCommand()
-			rc.afterFirstRead = 0
 			if err != nil {
-				s.connError(c, w, err)
+				s.connError(w, err)
 				return
 			}
-			if rc.deadlineSet {
-				s.setReadDeadline(c, time.Time{})
-				rc.deadlineSet = false
-			}
+			tr.end()
 		}
 		s.totalCmds.Add(1)
 		var quit bool
@@ -314,20 +328,21 @@ func (s *Server) handle(c net.Conn) {
 				var err error
 				pending, err = s.execSetRun(w, r, key, val, expire)
 				if err != nil {
-					s.connError(c, w, err)
+					s.connError(w, err)
 					return
 				}
 			}
 		}
 		if !batched {
+			wasAuthed := authed
 			quit = s.exec(w, args, &authed)
+			if authed && !wasAuthed {
+				r.SetLimits(resp.MaxArgs, resp.MaxBulkLen)
+			}
 		}
 		// Pipelining: replies are flushed only once every command already
 		// received has been executed.
 		if quit || (pending == nil && !r.CommandBuffered()) {
-			if s.cfg.WriteTimeout > 0 && w.Buffered() > 0 {
-				c.SetWriteDeadline(time.Now().Add(s.cfg.WriteTimeout))
-			}
 			if err := w.Flush(); err != nil {
 				return
 			}
@@ -340,15 +355,12 @@ func (s *Server) handle(c net.Conn) {
 
 // connError answers a protocol error and flushes pending replies before the
 // connection is closed.
-func (s *Server) connError(c net.Conn, w *resp.Writer, err error) {
+func (s *Server) connError(w *resp.Writer, err error) {
 	var pe *resp.ProtocolError
 	if errors.As(err, &pe) {
 		w.Error("ERR " + pe.Error())
 	}
 	if w.Buffered() > 0 {
-		if s.cfg.WriteTimeout > 0 {
-			c.SetWriteDeadline(time.Now().Add(s.cfg.WriteTimeout))
-		}
 		w.Flush()
 	}
 }
